@@ -393,7 +393,13 @@ class GatedRoPEBlock(nn.Module):
         ffn_out_std = (1.0 / math.sqrt(self.ffn_out.in_features)) * residual_scale
         nn.init.normal_(self.ffn_out.weight, std=ffn_out_std)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        key_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`key_mask`: optional `[batch_eff, seq_len]` (1 = real token). Padded tokens are
+        excluded as attention keys; their own outputs are unspecified."""
         batch_eff, seq_len, dim = x.shape
 
         h = self.attn_norm(x)
@@ -410,10 +416,14 @@ class GatedRoPEBlock(nn.Module):
         q, k = self.rope(q, k)
 
         attn_p = self.dropout if self.training else 0.0
+        attn_mask = None
+        if key_mask is not None:
+            attn_mask = key_mask.to(dtype=torch.bool)[:, None, None, :]
         attn = F.scaled_dot_product_attention(
             q,
             k,
             v,
+            attn_mask=attn_mask,
             dropout_p=attn_p,
         )
         attn = attn.transpose(1, 2).reshape(batch_eff, seq_len, dim)
@@ -464,12 +474,29 @@ class ConvNeXtV2TemporalMixer(nn.Module):
             std=(1.0 / math.sqrt(hidden_dim)) * residual_scale,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.dwconv(x.transpose(1, 2)).transpose(1, 2)
+    def forward(
+        self,
+        x: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`frame_mask`: optional `[B * bands, frames]` (1 = real frame). Padded frames
+        are zeroed before the depthwise conv (so they act like zero padding for the
+        real frames next to them) and excluded from the GRN time statistic."""
+        conv_in = x
+        if frame_mask is not None:
+            conv_in = x * frame_mask.to(dtype=x.dtype).unsqueeze(-1)
+        h = self.dwconv(conv_in.transpose(1, 2)).transpose(1, 2)
         h = self.norm(h)
         gate, val = self.pw_in(h).chunk(2, dim=-1)
         h = F.silu(gate) * val
-        gx = h.float().square().mean(dim=1, keepdim=True).add(1e-6).sqrt()
+        if frame_mask is None:
+            gx = h.float().square().mean(dim=1, keepdim=True).add(1e-6).sqrt()
+        else:
+            m = frame_mask.float().unsqueeze(-1)
+            gx = (
+                (h.float().square() * m).sum(dim=1, keepdim=True)
+                / m.sum(dim=1, keepdim=True).clamp_min(1.0)
+            ).add(1e-6).sqrt()
         nx = (gx / (gx.mean(dim=-1, keepdim=True) + 1e-6)).to(dtype=h.dtype)
         h = h + self.grn_gamma.to(dtype=h.dtype) * (h * nx) + self.grn_beta.to(
             dtype=h.dtype
@@ -526,10 +553,14 @@ class FineRateBoundaryBlock(nn.Module):
         module: nn.Module,
         x: torch.Tensor,
         use_checkpoint: bool,
+        mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Only pass the mask when there is one, so the unmasked (training) call
+        # signature and compiled graphs are unchanged.
+        args = (x,) if mask is None else (x, mask)
         if not use_checkpoint:
-            return module(x)
-        return checkpoint(module, x, use_reentrant=False)
+            return module(*args)
+        return checkpoint(module, *args, use_reentrant=False)
 
     def forward(
         self,
@@ -537,18 +568,20 @@ class FineRateBoundaryBlock(nn.Module):
         should_checkpoint: bool = False,
         keep_t: torch.Tensor | float | None = None,
         keep_f: torch.Tensor | float | None = None,
+        t_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """`t_mask`: optional `[B * bands, frames]` (1 = real frame)."""
         batch, frames, bands, dim = x.shape
         t_in = x.permute(0, 2, 1, 3).reshape(batch * bands, frames, dim)
         t_mixed = self._run_unit(
-            self.temporal_mixer, t_in, should_checkpoint
+            self.temporal_mixer, t_in, should_checkpoint, t_mask
         )
         x_mixed = t_mixed.reshape(batch, bands, frames, dim).permute(0, 2, 1, 3)
 
         if keep_t is not None and isinstance(keep_t, float) and keep_t == 0.0:
             x = x_mixed
         else:
-            t_out = self._run_unit(self.time_layer, t_mixed, should_checkpoint)
+            t_out = self._run_unit(self.time_layer, t_mixed, should_checkpoint, t_mask)
             t_out = t_out.reshape(batch, bands, frames, dim).permute(0, 2, 1, 3)
             x = t_out if keep_t is None else x_mixed + (t_out - x_mixed) * keep_t
 
@@ -687,10 +720,12 @@ class DualPathEncoder(nn.Module):
         module: nn.Module,
         x: torch.Tensor,
         use_checkpoint: bool,
+        mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        args = (x,) if mask is None else (x, mask)
         if not use_checkpoint:
-            return module(x)
-        return checkpoint(module, x, use_reentrant=False)
+            return module(*args)
+        return checkpoint(module, *args, use_reentrant=False)
 
     def _drop_keep_mask(
         self,
@@ -713,8 +748,27 @@ class DualPathEncoder(nn.Module):
         mask = mask_cpu.to(device=device, dtype=dtype, non_blocking=True)
         return mask / keep_prob
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`frame_mask`: optional `[B, frames]` (1 = real frame). Padded frames are
+        excluded from time attention keys and from the boundary blocks' temporal
+        conv / GRN statistics. Outputs at padded frames are unspecified."""
         batch, frames, bands, dim = x.shape
+        t_mask = None
+        if frame_mask is not None:
+            if frame_mask.shape != (batch, frames):
+                raise ValueError(
+                    f"frame_mask must be [B, T] = {(batch, frames)}, "
+                    f"got {tuple(frame_mask.shape)}."
+                )
+            t_mask = (
+                frame_mask.to(device=x.device, dtype=torch.bool)[:, None, :]
+                .expand(batch, bands, frames)
+                .reshape(batch * bands, frames)
+            )
         # Belt-and-braces: keep the residual stream in the autocast compute
         # dtype even if a caller passes fp32 tokens under autocast.
         if torch.is_autocast_enabled(x.device.type):
@@ -736,6 +790,7 @@ class DualPathEncoder(nn.Module):
             should_checkpoint=should_checkpoint,
             keep_t=keep_pre_t,
             keep_f=keep_pre_f,
+            t_mask=t_mask,
         )
 
         # 2. Unpatched fine-rate axial RoFormer stack: H^(l) = T_l(B_l(H^(l-1)))
@@ -761,7 +816,7 @@ class DualPathEncoder(nn.Module):
                     batch * bands, frames, dim
                 )
                 time_out = self._run_module(
-                    time_layer, time_in, should_checkpoint
+                    time_layer, time_in, should_checkpoint, t_mask
                 )
                 time_out = time_out.reshape(
                     batch, bands, frames, dim
@@ -798,6 +853,7 @@ class DualPathEncoder(nn.Module):
             should_checkpoint=should_checkpoint,
             keep_t=keep_post_t,
             keep_f=keep_post_f,
+            t_mask=t_mask,
         )
         return self.output_norm(u)
 
@@ -978,20 +1034,38 @@ class BandSplit(nn.Module):
         with torch.no_grad():
             self.cue_fc2_b[:, : config.dim].fill_(1.0)
 
-    def _local_temporal_anchor(self, frame_log_rms: torch.Tensor) -> torch.Tensor:
+    def _local_temporal_anchor(
+        self,
+        frame_log_rms: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`frame_mask` ([B, T], 1 = real frame): padded frames get zero weight and are
+        ignored by the chunk peak, so they cannot shift any real frame's anchor."""
         frames = frame_log_rms.shape[1]
+        valid = None
+        if frame_mask is not None:
+            valid = frame_mask.to(dtype=frame_log_rms.dtype).reshape(
+                frame_log_rms.shape[0], frames, 1
+            )
         win = min(self.LOCAL_ANCHOR_FRAMES, frames)
         if win % 2 == 0:
             win = max(1, win - 1)
         # Weight audible frames (within ~35 dB / 4.0 Nepers of the chunk peak)
         # so pre-song digital silence or full-mix breaks (-8.06) cannot drag down
         # local_anchor and create a ~0.5-1.0s temporal_relative spike at track start.
-        peak_log_rms = frame_log_rms.amax(dim=1, keepdim=True)
+        if valid is None:
+            peak_log_rms = frame_log_rms.amax(dim=1, keepdim=True)
+        else:
+            peak_log_rms = frame_log_rms.masked_fill(valid == 0, -1e4).amax(
+                dim=1, keepdim=True
+            )
         active_floor = peak_log_rms - 4.0
         clamped_log_rms = torch.maximum(frame_log_rms, active_floor)
         active_weight = (
             ((frame_log_rms - active_floor) / 1.5).clamp(0.0, 1.0) + 1e-3
         )
+        if valid is not None:
+            active_weight = active_weight * valid
         if win <= 1:
             return (clamped_log_rms * active_weight).sum(
                 dim=1, keepdim=True
@@ -1015,7 +1089,11 @@ class BandSplit(nn.Module):
         den = F.avg_pool1d(w_pad, kernel_size=win, stride=1).clamp_min(1e-6)
         return (num / den).transpose(1, 2)
 
-    def forward_real(self, real_imag: torch.Tensor) -> torch.Tensor:
+    def forward_real(
+        self,
+        real_imag: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         real_imag = real_imag.permute(0, 3, 2, 1, 4)
         batch, frames = real_imag.shape[0], real_imag.shape[1]
 
@@ -1043,7 +1121,7 @@ class BandSplit(nn.Module):
         ).sum(dim=2, keepdim=True) / feature_counts.sum()
         frame_log_rms = 0.5 * torch.log(frame_power + 1e-7)
         spectral_relative = (log_rms - frame_log_rms).clamp(-10.0, 10.0)
-        local_anchor = self._local_temporal_anchor(frame_log_rms)
+        local_anchor = self._local_temporal_anchor(frame_log_rms, frame_mask)
         temporal_relative = (frame_log_rms - local_anchor).clamp(-10.0, 10.0)
 
         cue_features = torch.cat(
@@ -1191,13 +1269,18 @@ class BandMaskGroup(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, frames, num_bands, _ = x.shape
         h = self.norm1(x)
         h_proj = torch.einsum("btnd,ndh->btnh", h, self.fc1_weight)
         h = F.silu(h_proj + self.fc1_bias[None, None].to(dtype=h_proj.dtype))
 
-        h_t = h.permute(0, 2, 3, 1).reshape(batch * num_bands, h.shape[-1], frames)
+        conv_in = h
+        if frame_mask is not None:
+            # Padded frames act like the conv's zero padding for neighbouring real frames.
+            conv_in = h * frame_mask.to(dtype=h.dtype).reshape(batch, frames, 1, 1)
+        h_t = conv_in.permute(0, 2, 3, 1).reshape(batch * num_bands, h.shape[-1], frames)
         h_t = self.temporal_dwconv(h_t).reshape(batch, num_bands, h.shape[-1], frames)
         h = h + h_t.permute(0, 3, 1, 2).to(dtype=h.dtype)
         h = h + F.silu(self.fc2(self.norm2(h))).to(dtype=h.dtype)
@@ -1314,7 +1397,11 @@ class MaskHead(nn.Module):
             mask_bias[:, ch, ch, :, :, 0] = 0.5
         self.register_buffer("mask_bias", mask_bias, persistent=False)
 
-    def forward_real(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_real(
+        self,
+        x: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         batch, frames = x.shape[0], x.shape[1]
         ctx = self.band_context_norm(x).reshape(
             batch * frames, self.num_bands, self.dim
@@ -1324,7 +1411,9 @@ class MaskHead(nn.Module):
             batch, frames, self.num_bands, self.dim
         )
 
-        first_src, first_idx = self.groups[0](x.index_select(2, self.groups[0].band_ids))
+        first_src, first_idx = self.groups[0](
+            x.index_select(2, self.groups[0].band_ids), frame_mask
+        )
         output = first_src.new_zeros(
             batch,
             self.matrix_channels,
@@ -1337,7 +1426,7 @@ class MaskHead(nn.Module):
 
         for group in self.groups[1:]:
             group_x = x.index_select(2, group.band_ids)
-            source, flat_indices = group(group_x)
+            source, flat_indices = group(group_x, frame_mask)
             output.index_copy_(3, flat_indices, source.float())
 
         device_type = output.device.type
@@ -1376,32 +1465,37 @@ class StemSeparator(nn.Module):
     def forward_masks_real(
         self,
         mixture_real_imag: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        tokens = self.band_split.forward_real(mixture_real_imag)
+        tokens = self.band_split.forward_real(mixture_real_imag, frame_mask)
         if tokens.shape[2] != self.config.num_bands:
             raise ValueError(
                 f"Expected {self.config.num_bands} band tokens, got {tokens.shape[2]}."
             )
-        tokens = self.encoder(tokens)
-        return self.mask_head.forward_real(tokens)
+        tokens = self.encoder(tokens, frame_mask=frame_mask)
+        return self.mask_head.forward_real(tokens, frame_mask)
 
     def forward(
         self,
         mixture_spec: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Returns 2x2 complex stereo vocal mask [B, C_out, C_in, F, T]."""
+        """Returns 2x2 complex stereo vocal mask [B, C_out, C_in, F, T].
+        `frame_mask` ([B, T], 1 = real frame) keeps padded STFT frames out of the
+        encoder's time attention and temporal statistics."""
         mixture_spec_c64 = mixture_spec.to(torch.complex64)
         mixture_real_imag = torch.view_as_real(mixture_spec_c64)
-        vocal_mask_ri = self.forward_masks_real(mixture_real_imag)
+        vocal_mask_ri = self.forward_masks_real(mixture_real_imag, frame_mask)
         return torch.view_as_complex(vocal_mask_ri)
 
     def estimate_specs(
         self,
         mixture_spec: torch.Tensor,
         mask_deadzone: float = 0.0,
+        frame_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         mixture_c64 = mixture_spec.to(torch.complex64)
-        vocal_mask = self(mixture_c64)
+        vocal_mask = self(mixture_c64, frame_mask=frame_mask)
         raw_vocal_est = (vocal_mask * mixture_c64.unsqueeze(1)).sum(dim=2).unsqueeze(1)
         mix_ref = mixture_c64[:, None]
         if mask_deadzone > 0.0:
@@ -3117,9 +3211,17 @@ def separate_tensor(
             win_length=model.config.win_length,
             window=stft_window,
         )
+        frame_mask = None
+        if usable < chunk_size:
+            # Short track: frames centred on padding stay out of the encoder's
+            # time attention / temporal statistics (center=True STFT framing).
+            valid_frames = (usable - 1) // model.config.hop_length + 1
+            frame_mask = (
+                torch.arange(spec.shape[-1], device=device) < valid_frames
+            ).unsqueeze(0)
         with autocast_context(device, precision):
             estimated_specs = model.estimate_specs(
-                spec, mask_deadzone=mask_deadzone
+                spec, mask_deadzone=mask_deadzone, frame_mask=frame_mask
             )
 
         estimated = make_istft(
