@@ -326,7 +326,7 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         parameter.numel() for parameter in model.mask_head.parameters()
     )
     print(
-        f"{config.num_bands}-band Overlapping Mel Pure RoPE Transformer "
+        f"{config.num_bands}-band Overlapping Mel RoPE Transformer "
         f"({config.depth}x axial @ dim={config.dim}) parameters: "
         f"{parameter_count / 1e6:.2f}M (split: {split_count / 1e6:.2f}M, "
         f"encoder: {encoder_count / 1e6:.2f}M, mask head: {mask_count / 1e6:.2f}M)"
@@ -548,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compile",
         action="store_true",
-        help="Compile Pure RoPE Transformer encoder layers with torch.compile.",
+        help="Compile RoPE Transformer encoder layers with torch.compile.",
     )
     parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument("--device", default=None, help="Torch device, for example cuda or cpu.")

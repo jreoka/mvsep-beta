@@ -46,7 +46,7 @@ class ModelConfig:
     dropout: float = 0.0
     drop_path: float = 0.02
     use_checkpoint: bool = True
-    architecture: str = "bsmel64_pure_roformer_v4"
+    architecture: str = "bsmel64_roformer_v4"
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
@@ -80,7 +80,7 @@ class ModelConfig:
             raise ValueError("drop_path must be in [0, 1).")
         if self.num_bands < 8:
             raise ValueError("num_bands must be at least 8.")
-        if self.architecture != "bsmel64_pure_roformer_v4":
+        if self.architecture != "bsmel64_roformer_v4":
             raise ValueError(f"Unsupported architecture {self.architecture!r}.")
 
 
@@ -434,7 +434,7 @@ class RotaryEmbedding(nn.Module):
 
 
 class GatedRoPEBlock(nn.Module):
-    """Pure RoPE Transformer block: QK-RMSNorm + Gated SDPA + SwiGLU FFN.
+    """RoPE Transformer block: QK-RMSNorm + Gated SDPA + SwiGLU FFN.
     Zero convolutions, zero auxiliary local operators.
     """
 
@@ -519,7 +519,7 @@ class GatedRoPEBlock(nn.Module):
 
 
 class GEGLUFusion(nn.Module):
-    """Orthogonal Discrepancy GEGLU Gated Residual Skip Fusion (pure linear, zero convs).
+    """Orthogonal Discrepancy GEGLU Gated Residual Skip Fusion (linear, zero convs).
     Re-injects fine input band features orthogonal to the deep axial representation.
     """
 
@@ -561,8 +561,8 @@ class GEGLUFusion(nn.Module):
         return y_deep + self.drop(self.wo(self.drop(gated)))
 
 
-class PureRoFormerEncoder(nn.Module):
-    """Pure Axial RoPE Transformer Separator (zero convs).
+class RoFormerEncoder(nn.Module):
+    """Axial RoPE Transformer Separator (zero convs).
     Alternates subband-axis and temporal-axis GatedRoPEBlock layers for `depth`
     layers, aggregates all axial depths via a learned per-layer readout, and
     fuses the input skip representation via orthogonal GEGLU fusion.
@@ -1052,7 +1052,7 @@ class MelBandSplit(nn.Module):
 
 
 class MelBandMaskGroup(nn.Module):
-    """Padded width-bucketed pure-MLP complex mask head predicting the 2x2
+    """Padded width-bucketed MLP complex mask head predicting the 2x2
     complex stereo mask for the target vocal stem (other = mix - vocals).
     """
 
@@ -1175,7 +1175,7 @@ class MelBandMaskGroup(nn.Module):
 
 
 class MelMaskHead(nn.Module):
-    """Overlapping Mel-Band Complex Mask Head (pure MLP + weighted overlap-add,
+    """Overlapping Mel-Band Complex Mask Head (MLP + weighted overlap-add,
     zero convs). Predicts the exact 2x2 complex stereo mask for the vocal stem
     `[B, C_out, C_in, F, T, 2]`; the complementary stem is derived directly via
     exact mixture consistency (`other = mix - vocals`), eliminating the 50%
@@ -1247,7 +1247,7 @@ class MelMaskHead(nn.Module):
 
 
 class StemSeparator(nn.Module):
-    """Overlapping Mel-Band Pure RoPE Transformer Separator (zero local
+    """Overlapping Mel-Band RoPE Transformer Separator (zero local
     convolutions) with single-stem 2x2 complex stereo masking and exact
     mixture consistency (`other = mix - vocals`).
     """
@@ -1259,7 +1259,7 @@ class StemSeparator(nn.Module):
             config.sample_rate, config.n_fft, config.num_bands
         )
         self.band_split = MelBandSplit(config, bands)
-        self.encoder = PureRoFormerEncoder(config)
+        self.encoder = RoFormerEncoder(config)
         self.mask_head = MelMaskHead(config, bands)
 
     def forward_masks_real(
@@ -3405,7 +3405,7 @@ def train(
         model.encoder.compile_layers(mode="default")
         print(
             f"Compiled {len(model.encoder.time_layers) + len(model.encoder.freq_layers)} "
-            "pure Gated-RoPE axial blocks and GEGLUFusion."
+            "Gated-RoPE axial blocks and GEGLUFusion."
         )
 
     stft_window = loss_module.window
@@ -3776,7 +3776,7 @@ def read_input_audio(path: str, sample_rate: int) -> torch.Tensor:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="64-Band Overlapping Mel Pure RoPE Transformer MVSEP Separator"
+        description="64-Band Overlapping Mel RoPE Transformer MVSEP Separator"
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--train", action="store_true")
@@ -3998,7 +3998,7 @@ def main() -> None:
         parameter.numel() for parameter in model.band_split.parameters()
     )
     print(
-        f"{config.num_bands}-band Overlapping Mel Pure RoPE Transformer "
+        f"{config.num_bands}-band Overlapping Mel RoPE Transformer "
         f"({config.depth}x axial @ dim={config.dim}) parameters: "
         f"{parameter_count / 1e6:.2f}M (split: {split_count / 1e6:.2f}M, "
         f"encoder: {encoder_count / 1e6:.2f}M, mask head: {mask_count / 1e6:.2f}M)"
