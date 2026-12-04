@@ -46,7 +46,7 @@ class ModelConfig:
     dropout: float = 0.0
     drop_path: float = 0.02
     use_checkpoint: bool = True
-    architecture: str = "bsmel64_roformer_v4"
+    architecture: str = "mel64_roformer_v4"
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
@@ -80,7 +80,7 @@ class ModelConfig:
             raise ValueError("drop_path must be in [0, 1).")
         if self.num_bands < 8:
             raise ValueError("num_bands must be at least 8.")
-        if self.architecture != "bsmel64_roformer_v4":
+        if self.architecture != "mel64_roformer_v4":
             raise ValueError(f"Unsupported architecture {self.architecture!r}.")
 
 
