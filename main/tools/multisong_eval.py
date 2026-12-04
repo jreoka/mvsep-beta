@@ -156,10 +156,9 @@ def checkpoint_matches_current_architecture(path: Path, mvsep: Any) -> bool:
             return False
 
         # Mirror mvsep's own checkpoint pickers: require at least the current
-        # CHECKPOINT_FORMAT_VERSION (v1+ for bs124_sub_roformer)
-        # as well as a valid ModelConfig and exact StemSeparator
-        # state-dict match so stale checkpoints are skipped during auto-selection
-        # rather than failing inside load_inference_weights.
+        # CHECKPOINT_FORMAT_VERSION as well as a valid ModelConfig and exact
+        # StemSeparator state-dict match so stale checkpoints are skipped during
+        # auto-selection rather than failing inside load_inference_weights.
         expected_format = getattr(mvsep, "CHECKPOINT_FORMAT_VERSION", None)
         if (
             expected_format is not None
@@ -282,7 +281,7 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
 
     if hasattr(args, "segment_seconds"):
         overlap_seconds = (
-            0.30 * args.segment_seconds
+            0.50 * args.segment_seconds
             if getattr(args, "overlap_seconds", None) is None
             else args.overlap_seconds
         )
@@ -317,6 +316,9 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
 
     model = mvsep.StemSeparator(config)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
+    split_count = sum(
+        parameter.numel() for parameter in model.band_split.parameters()
+    )
     encoder_count = sum(
         parameter.numel() for parameter in model.encoder.parameters()
     )
@@ -324,10 +326,10 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         parameter.numel() for parameter in model.mask_head.parameters()
     )
     print(
-        f"{config.num_bands}-band Residual SubRoFormer "
-        f"(1 pre + {config.depth}x axial[unpatched] + 1 post) "
-        f"parameters: {parameter_count / 1e6:.2f}M (encoder: {encoder_count / 1e6:.2f}M, "
-        f"mask head: {mask_count / 1e6:.2f}M)"
+        f"{config.num_bands}-band Overlapping Mel Pure RoPE Transformer "
+        f"({config.depth}x axial @ dim={config.dim}) parameters: "
+        f"{parameter_count / 1e6:.2f}M (split: {split_count / 1e6:.2f}M, "
+        f"encoder: {encoder_count / 1e6:.2f}M, mask head: {mask_count / 1e6:.2f}M)"
     )
     mvsep.load_inference_weights(model, str(checkpoint))
     model.to(device).eval()
@@ -392,7 +394,7 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
     mvsep, model, device, checkpoint, model_script = load_model(args)
     config = model.config
     overlap_seconds = (
-        0.30 * args.segment_seconds
+        0.50 * args.segment_seconds
         if getattr(args, "overlap_seconds", None) is None
         else args.overlap_seconds
     )
@@ -410,7 +412,8 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
     print(
         f"Inference: device={device}, precision={args.precision}, "
         f"segment={args.segment_seconds:g}s, overlap={overlap_seconds:g}s, "
-        f"mask_deadzone={mask_deadzone:g}, compile={getattr(args, 'compile', False)}"
+        f"mask_deadzone={mask_deadzone:g}, tta={getattr(args, 'tta', False)}, "
+        f"compile={getattr(args, 'compile', False)}"
     )
     print(f"Output stems: {', '.join(args.stems)}")
 
@@ -436,6 +439,7 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
                     precision=args.precision,
                     show_progress=False,
                     mask_deadzone=mask_deadzone,
+                    use_tta=getattr(args, "tta", False),
                 )
                 by_model_stem = dict(zip(mvsep.STEMS, predictions))
                 selected_predictions: dict[str, Any] = {}
@@ -519,12 +523,12 @@ def build_parser() -> argparse.ArgumentParser:
             "unquantized model output."
         ),
     )
-    parser.add_argument("--segment-seconds", type=float, default=8.0)
+    parser.add_argument("--segment-seconds", type=float, default=12.0)
     parser.add_argument(
         "--overlap-seconds",
         type=float,
         default=None,
-        help="Sliding-window overlap in seconds (default: 0.30 * --segment-seconds).",
+        help="Sliding-window overlap in seconds (default: 0.50 * --segment-seconds).",
     )
     parser.add_argument(
         "--mask-deadzone",
@@ -537,9 +541,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--tta",
+        action="store_true",
+        help="Enable stereo L/R + polarity flip TTA during inference.",
+    )
+    parser.add_argument(
         "--compile",
         action="store_true",
-        help="Compile SubRoFormer encoder layers with torch.compile.",
+        help="Compile Pure RoPE Transformer encoder layers with torch.compile.",
     )
     parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument("--device", default=None, help="Torch device, for example cuda or cpu.")
@@ -560,7 +569,7 @@ def main() -> None:
     if args.segment_seconds <= 0.0:
         raise ValueError("--segment-seconds must be positive.")
     if args.overlap_seconds is None:
-        args.overlap_seconds = 0.30 * args.segment_seconds
+        args.overlap_seconds = 0.50 * args.segment_seconds
     if args.overlap_seconds < 0.0:
         raise ValueError("--overlap-seconds cannot be negative.")
     if args.overlap_seconds >= args.segment_seconds:
