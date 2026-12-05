@@ -434,9 +434,7 @@ class RotaryEmbedding(nn.Module):
 
 
 class GatedRoPEBlock(nn.Module):
-    """RoPE Transformer block: QK-RMSNorm + Gated SDPA + SwiGLU FFN.
-    Zero convolutions, zero auxiliary local operators.
-    """
+    """RoPE Transformer block: QK-RMSNorm + Gated SDPA + SwiGLU FFN."""
 
     def __init__(
         self,
@@ -519,7 +517,7 @@ class GatedRoPEBlock(nn.Module):
 
 
 class GEGLUFusion(nn.Module):
-    """Orthogonal Discrepancy GEGLU Gated Residual Skip Fusion (linear, zero convs).
+    """Orthogonal Discrepancy GEGLU Gated Residual Skip Fusion.
     Re-injects fine input band features orthogonal to the deep axial representation.
     """
 
@@ -562,7 +560,7 @@ class GEGLUFusion(nn.Module):
 
 
 class RoFormerEncoder(nn.Module):
-    """Axial RoPE Transformer Separator (zero convs).
+    """Axial RoPE Transformer Separator.
     Alternates subband-axis and temporal-axis GatedRoPEBlock layers for `depth`
     layers, aggregates all axial depths via a learned per-layer readout, and
     fuses the input skip representation via orthogonal GEGLU fusion.
@@ -1175,8 +1173,8 @@ class MelBandMaskGroup(nn.Module):
 
 
 class MelMaskHead(nn.Module):
-    """Overlapping Mel-Band Complex Mask Head (MLP + weighted overlap-add,
-    zero convs). Predicts the exact 2x2 complex stereo mask for the vocal stem
+    """Overlapping Mel-Band Complex Mask Head (MLP + weighted overlap-add).
+    Predicts the exact 2x2 complex stereo mask for the vocal stem
     `[B, C_out, C_in, F, T, 2]`; the complementary stem is derived directly via
     exact mixture consistency (`other = mix - vocals`), eliminating the 50%
     projected nullspace of dual-stem masks.
@@ -1247,8 +1245,8 @@ class MelMaskHead(nn.Module):
 
 
 class StemSeparator(nn.Module):
-    """Overlapping Mel-Band RoPE Transformer Separator (zero local
-    convolutions) with single-stem 2x2 complex stereo masking and exact
+    """Overlapping Mel-Band RoPE Transformer Separator 
+    with single-stem 2x2 complex stereo masking and exact
     mixture consistency (`other = mix - vocals`).
     """
 
