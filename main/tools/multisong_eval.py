@@ -523,7 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
             "unquantized model output."
         ),
     )
-    parser.add_argument("--segment-seconds", type=float, default=12.0)
+    parser.add_argument("--segment-seconds", type=float, default=8)
     parser.add_argument(
         "--overlap-seconds",
         type=float,

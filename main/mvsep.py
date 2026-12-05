@@ -3916,7 +3916,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hop_length", type=int, default=441)
     parser.add_argument("--win_length", type=int, default=2048)
     parser.add_argument("--num_bands", type=int, default=124)
-    parser.add_argument("--segment_seconds", type=float, default=12)
+    parser.add_argument("--segment_seconds", type=float, default=8)
     parser.add_argument(
         "--inference_overlap_seconds",
         type=float,
