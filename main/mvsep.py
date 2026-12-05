@@ -25,9 +25,9 @@ from tqdm import tqdm
 STEMS = ("vocals", "other")
 AUDIO_EXTENSIONS = (".wav", ".flac")
 VALIDATION_METRIC = "mean_full_track_sdr_v1"
-CHECKPOINT_FORMAT_VERSION = 4
+CHECKPOINT_FORMAT_VERSION = 8
 RUNTIME_CONFIG_FIELDS = frozenset({"use_checkpoint", "dropout", "drop_path"})
-WIDTH_BUCKET_BOUNDS = (4, 8, 12, 20, 32, 48, 64, 128, 208, 288)
+WIDTH_BUCKET_BOUNDS = (4, 6, 8, 12, 16, 24, 36, 56, 96)
 
 
 @dataclass
@@ -38,7 +38,7 @@ class ModelConfig:
     win_length: int = 2048
     audio_channels: int = 2
     num_stems: int = len(STEMS)
-    num_bands: int = 64
+    num_bands: int = 124
     dim: int = 256
     depth: int = 16
     num_heads: int = 8
@@ -46,7 +46,7 @@ class ModelConfig:
     dropout: float = 0.0
     drop_path: float = 0.02
     use_checkpoint: bool = True
-    architecture: str = "mel64_roformer_v4"
+    architecture: str = "mel124_trap_df3_ls_roformer_v8"
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
@@ -78,9 +78,9 @@ class ModelConfig:
             raise ValueError("dropout must be in [0, 1).")
         if not 0.0 <= self.drop_path < 1.0:
             raise ValueError("drop_path must be in [0, 1).")
-        if self.num_bands < 8:
-            raise ValueError("num_bands must be at least 8.")
-        if self.architecture != "mel64_roformer_v4":
+        if self.num_bands != 124:
+            raise ValueError(f"This architecture requires num_bands=124, got {self.num_bands}.")
+        if self.architecture != "mel124_trap_df3_ls_roformer_v8":
             raise ValueError(f"Unsupported architecture {self.architecture!r}.")
 
 
@@ -223,17 +223,22 @@ def build_overlapping_mel_bands(
     sample_rate: int,
     n_fft: int,
     num_bands: int,
+    overlap_frac: float = 0.20,
+    max_edge_bins: int = 8,
 ) -> list[MelBandSpec]:
-    """Constructs `num_bands` overlapping triangular Mel-scale subbands with an
-    exact partition of unity over all `n_fft // 2 + 1` STFT bins:
+    """Constructs `num_bands` flat-top trapezoidal Mel-scale subbands with a
+    narrow edge crossfade and an exact partition of unity over all
+    `n_fft // 2 + 1` STFT bins:
         sum_{k: f in band_k} w_{k, f} == 1.0  for every bin f.
 
     Key properties:
-    - Enforces peak spacing >= 2 bins whenever feasible so every adjacent pair
-      of bands shares at least one interior overlap bin (zero hard seams and no
-      wasted 1-bin DC-only token).
-    - First band is one-sided low-pass (DC to peak_1) and last band is one-sided
-      high-pass (peak_{K-2} to Nyquist).
+    - Partitions `[0, freq_bins)` into disjoint vocal-focused Mel-interpolated
+      base intervals (width >= 2 bins whenever feasible).
+    - Applies a symmetric linear crossfade of `h` bins on each side of every
+      interior boundary (`h = clamp(round(overlap_frac * min_adj), 1, max_edge_bins)`
+      and `h <= min_adj // 2`), giving a 2-bin crossfade on narrow low-frequency
+      bands and ~20% (up to 8 bins/side) on wider bands while keeping flat
+      unity interiors and avoiding full-triangle width bloat.
     """
     freq_bins = n_fft // 2 + 1
     if num_bands < 2 or num_bands > freq_bins:
@@ -255,65 +260,48 @@ def build_overlapping_mel_bands(
         nyquist,
     )
     knots_mel = np.array([_hz_to_mel(h) for h in knots_hz], dtype=np.float64)
-    u = np.linspace(0.0, 1.0, num_bands, dtype=np.float64)
-    mel_points = np.interp(u, knots_frac, knots_mel)
-    hz_points = np.array([_mel_to_hz(m) for m in mel_points], dtype=np.float64)
-    bin_float = hz_points * (n_fft / float(sample_rate))
+    u = np.linspace(0.0, 1.0, num_bands + 1, dtype=np.float64)
+    mel_edges = np.interp(u, knots_frac, knots_mel)
+    hz_edges = np.array([_mel_to_hz(m) for m in mel_edges], dtype=np.float64)
+    bin_edges = np.rint(hz_edges * (n_fft / float(sample_rate))).astype(np.int64)
 
-    min_gap = 2 if (num_bands - 1) * 2 <= (freq_bins - 1) else 1
-    peaks = np.rint(bin_float).astype(np.int64)
-    peaks[0] = 0
-    peaks[-1] = freq_bins - 1
-    for k in range(1, num_bands - 1):
-        min_peak = int(peaks[k - 1]) + min_gap
-        max_peak = (freq_bins - 1) - (num_bands - 1 - k) * min_gap
-        peaks[k] = min(max(int(peaks[k]), min_peak), max_peak)
+    min_width = 2 if num_bands * 2 <= freq_bins else 1
+    bin_edges[0] = 0
+    bin_edges[-1] = freq_bins
+    for k in range(1, num_bands):
+        min_edge = int(bin_edges[k - 1]) + min_width
+        max_edge = freq_bins - (num_bands - k) * min_width
+        bin_edges[k] = min(max(int(bin_edges[k]), min_edge), max_edge)
 
-    bin_idx = np.arange(freq_bins, dtype=np.float64)
-    raw_weights = np.zeros((num_bands, freq_bins), dtype=np.float64)
+    base_widths = np.diff(bin_edges)
+    weights = np.zeros((num_bands, freq_bins), dtype=np.float64)
     for k in range(num_bands):
-        p = float(peaks[k])
-        if k == 0:
-            p_right = float(peaks[1])
-            mask = bin_idx <= p_right
-            raw_weights[k, mask] = np.clip(
-                (p_right - bin_idx[mask]) / max(p_right - p, 1.0), 0.0, 1.0
-            )
-            raw_weights[k, 0] = 1.0
-        elif k == num_bands - 1:
-            p_left = float(peaks[k - 1])
-            mask = bin_idx >= p_left
-            raw_weights[k, mask] = np.clip(
-                (bin_idx[mask] - p_left) / max(p - p_left, 1.0), 0.0, 1.0
-            )
-            raw_weights[k, freq_bins - 1] = 1.0
-        else:
-            p_left = float(peaks[k - 1])
-            p_right = float(peaks[k + 1])
-            left_mask = (bin_idx >= p_left) & (bin_idx <= p)
-            right_mask = (bin_idx > p) & (bin_idx <= p_right)
-            raw_weights[k, left_mask] = (bin_idx[left_mask] - p_left) / max(
-                p - p_left, 1.0
-            )
-            raw_weights[k, right_mask] = (p_right - bin_idx[right_mask]) / max(
-                p_right - p, 1.0
-            )
-            raw_weights[k, int(peaks[k])] = 1.0
+        weights[k, int(bin_edges[k]) : int(bin_edges[k + 1])] = 1.0
 
-    weight_sum = raw_weights.sum(axis=0, keepdims=True)
-    if np.any(weight_sum <= 0.0):
-        raise RuntimeError("Mel band construction left an uncovered frequency bin.")
-    norm_weights = raw_weights / weight_sum
+    for k in range(1, num_bands):
+        edge = int(bin_edges[k])
+        w_left = int(base_widths[k - 1])
+        w_right = int(base_widths[k])
+        half_overlap = max(1, int(round(overlap_frac * min(w_left, w_right))))
+        half_overlap = min(half_overlap, max_edge_bins, w_left // 2, w_right // 2)
+        if half_overlap <= 0:
+            continue
+        ramp = (np.arange(2 * half_overlap, dtype=np.float64) + 0.5) / (
+            2.0 * half_overlap
+        )
+        sl = slice(edge - half_overlap, edge + half_overlap)
+        weights[k - 1, sl] = 1.0 - ramp
+        weights[k, sl] = ramp
 
     bands: list[MelBandSpec] = []
     hz_per_bin = float(sample_rate) / float(n_fft)
     for k in range(num_bands):
-        active = np.nonzero(norm_weights[k] > 1e-7)[0]
+        active = np.nonzero(weights[k] > 1e-7)[0]
         if active.size == 0:
             raise RuntimeError(f"Mel band {k} has empty bin support.")
         start = int(active[0])
         end = int(active[-1]) + 1
-        w_slice = norm_weights[k, start:end]
+        w_slice = weights[k, start:end]
         center_bin = float(np.sum(np.arange(start, end) * w_slice) / np.sum(w_slice))
         bands.append(
             MelBandSpec(
@@ -330,7 +318,7 @@ def build_overlapping_mel_bands(
         check[b.start : b.end] += np.asarray(b.weights, dtype=np.float64)
     if not np.allclose(check, 1.0, atol=1e-5):
         raise RuntimeError(
-            f"Overlapping Mel bands failed partition of unity: "
+            f"Trapezoidal Mel bands failed partition of unity: "
             f"min={check.min():.6f}, max={check.max():.6f}"
         )
     return bands
@@ -434,7 +422,7 @@ class RotaryEmbedding(nn.Module):
 
 
 class GatedRoPEBlock(nn.Module):
-    """RoPE Transformer block: QK-RMSNorm + Gated SDPA + SwiGLU FFN."""
+    """RoPE Transformer block: QK-RMSNorm + Gated SDPA + Conv-SwiGLU FFN."""
 
     def __init__(
         self,
@@ -442,6 +430,7 @@ class GatedRoPEBlock(nn.Module):
         num_heads: int = 8,
         ffn_mult: float = 3.5,
         rope_base: float = 10_000.0,
+        ffn_kernel_size: int = 3,
         dropout: float = 0.0,
         residual_scale: float = 1.0,
     ):
@@ -458,21 +447,33 @@ class GatedRoPEBlock(nn.Module):
         self.k_norm = nn.RMSNorm(self.head_dim)
         self.rope = RotaryEmbedding(self.head_dim, base=rope_base)
         self.attn_out = nn.Linear(dim, dim, bias=False)
+        self.ls_attn = nn.Parameter(torch.full((dim,), residual_scale))
 
         self.ffn_norm = nn.RMSNorm(dim)
         self.ffn_in = nn.Linear(dim, ffn_hidden * 2, bias=False)
+        self.ffn_dwconv = nn.Conv1d(
+            ffn_hidden,
+            ffn_hidden,
+            kernel_size=ffn_kernel_size,
+            padding=ffn_kernel_size // 2,
+            groups=ffn_hidden,
+            bias=True,
+        )
         self.ffn_out = nn.Linear(ffn_hidden, dim, bias=False)
+        self.ls_ffn = nn.Parameter(torch.full((dim,), residual_scale))
 
         self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
-        self._init_weights(residual_scale)
+        self._init_weights()
 
-    def _init_weights(self, residual_scale: float) -> None:
+    def _init_weights(self) -> None:
         in_std = 1.0 / math.sqrt(self.dim)
-        for proj in (self.qkvg_proj, self.ffn_in):
+        for proj in (self.qkvg_proj, self.ffn_in, self.attn_out):
             nn.init.normal_(proj.weight, std=in_std)
-        nn.init.normal_(self.attn_out.weight, std=in_std * residual_scale)
-        ffn_out_std = (1.0 / math.sqrt(self.ffn_out.in_features)) * residual_scale
-        nn.init.normal_(self.ffn_out.weight, std=ffn_out_std)
+        nn.init.normal_(self.ffn_out.weight, std=1.0 / math.sqrt(self.ffn_out.in_features))
+        # Delta-init depthwise conv so Conv-SwiGLU starts as exact SwiGLU
+        nn.init.zeros_(self.ffn_dwconv.weight)
+        self.ffn_dwconv.weight.data[:, 0, self.ffn_dwconv.kernel_size[0] // 2] = 1.0
+        nn.init.zeros_(self.ffn_dwconv.bias)
 
     def forward(
         self,
@@ -507,12 +508,15 @@ class GatedRoPEBlock(nn.Module):
         )
         attn = attn.transpose(1, 2).reshape(batch_eff, seq_len, dim)
         attn = attn * torch.sigmoid(attn_gate)
-        x = x + self.drop(self.attn_out(attn))
+        x = x + self.drop(self.attn_out(attn) * self.ls_attn.to(dtype=x.dtype))
 
         h = self.ffn_norm(x)
         ffn_gate, ffn_val = self.ffn_in(h).chunk(2, dim=-1)
+        if key_mask is not None:
+            ffn_gate = ffn_gate * key_mask.to(dtype=ffn_gate.dtype).unsqueeze(-1)
+        ffn_gate = self.ffn_dwconv(ffn_gate.transpose(1, 2)).transpose(1, 2)
         ffn = F.silu(ffn_gate) * ffn_val
-        x = x + self.drop(self.ffn_out(self.drop(ffn)))
+        x = x + self.drop(self.ffn_out(self.drop(ffn)) * self.ls_ffn.to(dtype=x.dtype))
         return x
 
 
@@ -578,6 +582,7 @@ class RoFormerEncoder(nn.Module):
                 num_heads=config.num_heads,
                 ffn_mult=config.ffn_mult,
                 rope_base=1_000.0,
+                ffn_kernel_size=3,
                 dropout=config.dropout,
                 residual_scale=res_scale,
             )
@@ -589,6 +594,7 @@ class RoFormerEncoder(nn.Module):
                 num_heads=config.num_heads,
                 ffn_mult=config.ffn_mult,
                 rope_base=10_000.0,
+                ffn_kernel_size=5,
                 dropout=config.dropout,
                 residual_scale=res_scale,
             )
@@ -713,8 +719,8 @@ class RoFormerEncoder(nn.Module):
 
 
 class MelBandInputGroup(nn.Module):
-    """Padded width-bucketed overlapping Mel-band input projection with
-    triangular-weighted stereo spatial cues (M/S ratio, ILD, complex coherence).
+    """Padded width-bucketed flat-top trapezoidal Mel-band input projection with
+    window-weighted stereo spatial cues (M/S ratio, ILD, complex coherence).
     Bucketing bands into a handful of padded widths eliminates dozens of small
     per-width kernel launches while preserving exact per-band RMS normalization.
     """
@@ -823,18 +829,23 @@ class MelBandInputGroup(nn.Module):
             (ms_log_ratio, lr_log_ratio, coh_real, coh_imag), dim=-1
         )
 
+        # Phase-preserving power compression (|X|^0.5) so quiet vocal harmonics
+        # are not crushed by loud transients inside wider bands before RMS norm
+        bin_pow = gathered[..., 0].square() + gathered[..., 1].square()
+        comp_gathered = gathered * (bin_pow + 1e-10).pow(-0.25)[..., None]
+
         # Exact unpadded RMS normalization over valid bins only
         raw_total = (
-            (left_r.square() + left_i.square() + right_r.square() + right_i.square())
+            (comp_gathered[..., 0].square() + comp_gathered[..., 1].square()).sum(dim=-1)
             * vmask
         ).sum(dim=-1)
         raw_mean_sq = (
             raw_total / self.valid_feature_widths[None, None]
         ).unsqueeze(-1)
 
-        features = (gathered * vmask[..., None, None]).reshape(
-            gathered.shape[0],
-            gathered.shape[1],
+        features = (comp_gathered * vmask[..., None, None]).reshape(
+            comp_gathered.shape[0],
+            comp_gathered.shape[1],
             self.num_group_bands,
             self.feature_width,
         )
@@ -1050,15 +1061,16 @@ class MelBandSplit(nn.Module):
 
 
 class MelBandMaskGroup(nn.Module):
-    """Padded width-bucketed MLP complex mask head predicting the 2x2
-    complex stereo mask for the target vocal stem (other = mix - vocals).
+    """Padded width-bucketed MLP complex mask head predicting a 3-tap deep
+    filtering 2x2 stereo mask on narrow bands (<=12 bins) and a 1-tap center
+    2x2 stereo mask on wider high-frequency bands.
     """
 
     @staticmethod
     def _select_bottleneck_dim(padded_width: int, hidden_dim: int) -> int:
         if padded_width <= 12:
             return 0
-        if padded_width <= 32:
+        if padded_width <= 36:
             return min(hidden_dim, 160)
         if padded_width <= 64:
             return min(hidden_dim, 128)
@@ -1075,7 +1087,8 @@ class MelBandMaskGroup(nn.Module):
         self.audio_channels = config.audio_channels
         self.matrix_channels = self.audio_channels * self.audio_channels
         self.padded_width = padded_width
-        self.out_channels = self.matrix_channels
+        self.num_taps = 3 if padded_width <= 12 else 1
+        self.out_channels = self.num_taps * self.matrix_channels
         feature_width = padded_width * self.out_channels * 2
         self.num_group_bands = len(band_ids)
 
@@ -1157,28 +1170,65 @@ class MelBandMaskGroup(nn.Module):
             frames,
             self.num_group_bands,
             self.padded_width,
-            self.out_channels,
+            self.num_taps,
+            self.matrix_channels,
             2,
         )
-        source = raw.permute(0, 4, 1, 2, 3, 5).reshape(
+        source = raw.permute(0, 4, 5, 1, 2, 3, 6).reshape(
             batch,
-            self.out_channels,
+            self.num_taps,
+            self.matrix_channels,
             frames,
             self.num_group_bands * self.padded_width,
             2,
         )
         # Zero weights on padded slots ensure exact overlap-add synthesis
-        source = source * self.flat_bin_weights[None, None, None, :, None]
+        source = source * self.flat_bin_weights[None, None, None, None, :, None]
         return source, self.flat_freq_indices
 
 
-class MelMaskHead(nn.Module):
-    """Overlapping Mel-Band Complex Mask Head (MLP + weighted overlap-add).
-    Predicts the exact 2x2 complex stereo mask for the vocal stem
-    `[B, C_out, C_in, F, T, 2]`; the complementary stem is derived directly via
-    exact mixture consistency (`other = mix - vocals`), eliminating the 50%
-    projected nullspace of dual-stem masks.
+class MaskRefiner2D(nn.Module):
+    """Lightweight 2-layer 3x3 depthwise-separable residual conv over (F, T)
+    to polish bin-level cross-band seams and temporal mask continuity.
+    Zero-initialized output so it starts as an exact identity residual.
     """
+
+    def __init__(self, channels: int, hidden: int = 48):
+        super().__init__()
+        self.dw1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels)
+        self.pw1 = nn.Conv2d(channels, hidden, kernel_size=1)
+        self.dw2 = nn.Conv2d(hidden, hidden, kernel_size=3, padding=1, groups=hidden)
+        self.pw2 = nn.Conv2d(hidden, channels, kernel_size=1)
+        nn.init.zeros_(self.pw2.weight)
+        nn.init.zeros_(self.pw2.bias)
+
+    def forward(
+        self,
+        mask_2d: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if frame_mask is not None:
+            t_valid = frame_mask.to(dtype=mask_2d.dtype)[:, None, None, :]
+            h = mask_2d * t_valid
+        else:
+            t_valid = None
+            h = mask_2d
+        h = F.silu(self.pw1(self.dw1(h)))
+        if t_valid is not None:
+            h = h * t_valid
+        delta = self.pw2(self.dw2(h))
+        if t_valid is not None:
+            delta = delta * t_valid
+        return mask_2d + delta
+
+
+class MelMaskHead(nn.Module):
+    """Trapezoidal Mel-Band 3-Tap Deep-Filtering Complex Mask Head + 2D Refiner.
+    Predicts `[B, 3, C_out, C_in, F, T, 2]` (taps t-1, t, t+1) for the vocal stem;
+    the complementary stem is derived via exact mixture consistency (`other = mix - vocals`).
+    """
+
+    NUM_TAPS = 3
 
     def __init__(
         self,
@@ -1189,7 +1239,6 @@ class MelMaskHead(nn.Module):
         self.dim = config.dim
         self.audio_channels = config.audio_channels
         self.matrix_channels = self.audio_channels * self.audio_channels
-        self.out_channels = self.matrix_channels
         self.freq_bins = config.n_fft // 2 + 1
 
         grouped_ids: dict[int, list[int]] = {}
@@ -1199,10 +1248,15 @@ class MelMaskHead(nn.Module):
             MelBandMaskGroup(config, bands, ids, padded_width)
             for padded_width, ids in sorted(grouped_ids.items())
         )
+        self.refiner = MaskRefiner2D(
+            channels=self.NUM_TAPS * self.matrix_channels * 2,
+            hidden=48,
+        )
 
-        # Initialize vocal mask around 0.5 * Identity so initial split is 50/50
+        # Initialize center tap (tap=1) around 0.5 * Identity so initial split is 50/50
         mask_bias = torch.zeros(
             1,
+            self.NUM_TAPS,
             self.audio_channels,
             self.audio_channels,
             1,
@@ -1211,14 +1265,19 @@ class MelMaskHead(nn.Module):
             dtype=torch.float32,
         )
         for ch in range(self.audio_channels):
-            mask_bias[:, ch, ch, :, :, 0] = 0.5
+            mask_bias[:, 1, ch, ch, :, :, 0] = 0.5
         self.register_buffer("mask_bias", mask_bias, persistent=False)
 
-    def forward_real(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_real(
+        self,
+        x: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         batch, frames = x.shape[0], x.shape[1]
         output = x.new_zeros(
             batch,
-            self.out_channels,
+            self.NUM_TAPS,
+            self.matrix_channels,
             frames,
             self.freq_bins,
             2,
@@ -1227,18 +1286,37 @@ class MelMaskHead(nn.Module):
         for group in self.groups:
             group_x = x.index_select(2, group.band_ids)
             source, flat_indices = group(group_x)
-            output.index_add_(3, flat_indices, source.float())
+            if group.num_taps == self.NUM_TAPS:
+                output.index_add_(4, flat_indices, source.float())
+            else:
+                output[:, 1:2].index_add_(4, flat_indices, source.float())
+
+        # [B, 3, 4, T, F, 2] -> [B, 24, F, T] for 2D bin/frame refinement
+        mask_2d = (
+            output.permute(0, 1, 2, 5, 4, 3)
+            .reshape(batch, self.NUM_TAPS * self.matrix_channels * 2, self.freq_bins, frames)
+            .contiguous()
+        )
+        device_type = mask_2d.device.type
+        no_autocast = (
+            torch.amp.autocast(device_type=device_type, enabled=False)
+            if device_type == "cuda"
+            else contextlib.nullcontext()
+        )
+        with no_autocast:
+            mask_2d = self.refiner(mask_2d.float(), frame_mask=frame_mask)
 
         refined = (
-            output.reshape(
+            mask_2d.reshape(
                 batch,
+                self.NUM_TAPS,
                 self.audio_channels,
                 self.audio_channels,
-                frames,
-                self.freq_bins,
                 2,
+                self.freq_bins,
+                frames,
             )
-            .permute(0, 1, 2, 4, 3, 5)
+            .permute(0, 1, 2, 3, 5, 6, 4)
             .contiguous()
         )
         return refined + self.mask_bias
@@ -1271,14 +1349,14 @@ class StemSeparator(nn.Module):
                 f"Expected {self.config.num_bands} band tokens, got {tokens.shape[2]}."
             )
         tokens = self.encoder(tokens, frame_mask=frame_mask)
-        return self.mask_head.forward_real(tokens)
+        return self.mask_head.forward_real(tokens, frame_mask=frame_mask)
 
     def forward(
         self,
         mixture_spec: torch.Tensor,
         frame_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Returns 2x2 complex stereo mask for vocals: [B, C_out, C_in, F, T]."""
+        """Returns 3-tap 2x2 complex stereo mask for vocals: [B, 3, C_out, C_in, F, T]."""
         mixture_spec_c64 = mixture_spec.to(torch.complex64)
         mixture_real_imag = torch.view_as_real(mixture_spec_c64)
         masks_ri = self.forward_masks_real(mixture_real_imag, frame_mask)
@@ -1291,8 +1369,16 @@ class StemSeparator(nn.Module):
         frame_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         mixture_c64 = mixture_spec.to(torch.complex64)
-        vocal_mask = self(mixture_c64, frame_mask=frame_mask)  # [B, C_out, C_in, F, T]
-        vocal_est = (vocal_mask * mixture_c64[:, None]).sum(dim=2)  # [B, C_out, F, T]
+        vocal_mask = self(mixture_c64, frame_mask=frame_mask)  # [B, 3, C_out, C_in, F, T]
+        c_max = 3.0
+        mask_abs_sq = vocal_mask.real.square() + vocal_mask.imag.square()
+        vocal_mask = vocal_mask * (c_max * torch.rsqrt(c_max * c_max + mask_abs_sq))
+        mix_pad = F.pad(mixture_c64, (1, 1))
+        mix_taps = torch.stack(
+            (mix_pad[..., :-2], mix_pad[..., 1:-1], mix_pad[..., 2:]),
+            dim=1,
+        )  # [B, 3, C_in, F, T]
+        vocal_est = (vocal_mask * mix_taps[:, :, None]).sum(dim=(1, 3))  # [B, C_out, F, T]
 
         if mask_deadzone > 0.0:
             mix_mag = mixture_c64.abs()
@@ -1513,20 +1599,22 @@ def tamed_sdr_loss(
             if target_power.ndim > 1
             else target_power
         )
-        valid = (target_power > 1e-6) & (target_power > 5e-3 * ref_power)
-        if not valid.any():
+        # Keep every audible chunk active (including quiet/silent vocal chunks)
+        # using a mixture-anchored SNR floor so bleed receives direct L2 SDR pressure
+        audible = ref_power.expand_as(target_power) > 1e-6
+        if not audible.any():
             return p.new_tensor(0.0)
-        anchor_power = torch.maximum(target_power, 0.10 * ref_power)
-        floored_error = error_power + rel_error_floor * anchor_power + 1e-9
-        ratio_db = 10.0 * torch.log10((target_power + 1e-9) / floored_error)
+        signal_anchor = target_power + 0.01 * ref_power + 1e-9
+        floored_error = error_power + rel_error_floor * signal_anchor + 1e-9
+        ratio_db = 10.0 * torch.log10(signal_anchor / floored_error)
         ratio_db = saturation_db * torch.tanh(ratio_db / saturation_db)
-        valid_f = valid.to(p.dtype)
+        valid_f = audible.to(p.dtype)
         if ratio_db.ndim > 1:
             per_item = -(ratio_db * valid_f).sum(dim=-1) / valid_f.sum(
                 dim=-1
             ).clamp_min(1.0)
             return per_item.mean()
-        return -ratio_db[valid].mean()
+        return -ratio_db[audible].mean()
 
     def _stereo_sdr(p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         lr_sdr = _sdr_term(p, t)
@@ -2358,6 +2446,8 @@ class StemDataset(Dataset):
 
         if random.random() < 0.5:
             targets = targets.flip(dims=(1,))
+        if random.random() < 0.05:
+            targets = targets.mean(dim=1, keepdim=True).expand_as(targets).clone()
 
         vocal = targets[0]
         if random.random() < 0.20:
@@ -2404,6 +2494,9 @@ class StemDataset(Dataset):
             other = apply_reverb(other, sample_rate)
         if random.random() < 0.08:
             other = add_noise_floor(other, sample_rate)
+        vocal_rms = targets[0].square().mean().sqrt()
+        if random.random() < 0.025 and vocal_rms > 2e-3:
+            other = torch.zeros_like(other)
         targets[1] = other
 
         if random.random() < 0.16:
@@ -2435,6 +2528,13 @@ class StemDataset(Dataset):
         for _attempt in range(20):
             try:
                 targets = self._augment(self._sample_targets(), self.sample_rate)
+                if random.random() < 0.12:
+                    targets_2 = self._augment(self._sample_targets(), self.sample_rate)
+                    alpha = random.uniform(0.35, 0.65)
+                    targets = alpha * targets + (1.0 - alpha) * targets_2
+                    peak = targets.sum(dim=0).abs().amax()
+                    if peak > 1.0:
+                        targets = targets * (0.98 / peak)
                 mixture = targets.sum(dim=0)
                 if mixture.square().mean().sqrt() < self.min_activity_rms:
                     continue
@@ -2612,7 +2712,7 @@ class _EMAStateView(nn.Module):
         return None
 
 
-NO_DECAY_KEYWORDS = ("bias", "norm", "gamma", "gate", "layer_mix")
+NO_DECAY_KEYWORDS = ("bias", "norm", "gamma", "gate", "layer_mix", "dw", "ls_")
 
 
 def split_decay_parameters(
@@ -3050,10 +3150,29 @@ def separate_tensor(
     if not use_tta:
         return out
 
-    flipped = -mixture.flip(dims=(0,))
-    out_flip = _separate_single_pass(
+    out_swap = _separate_single_pass(
         model,
-        flipped,
+        mixture.flip(dims=(0,)),
+        chunk_size=chunk_size,
+        overlap=overlap,
+        device=device,
+        precision=precision,
+        show_progress=False,
+        mask_deadzone=mask_deadzone,
+    )
+    out_inv = _separate_single_pass(
+        model,
+        -mixture,
+        chunk_size=chunk_size,
+        overlap=overlap,
+        device=device,
+        precision=precision,
+        show_progress=False,
+        mask_deadzone=mask_deadzone,
+    )
+    out_both = _separate_single_pass(
+        model,
+        -mixture.flip(dims=(0,)),
         chunk_size=chunk_size,
         overlap=overlap,
         device=device,
@@ -3062,7 +3181,8 @@ def separate_tensor(
         mask_deadzone=mask_deadzone,
     )
     return [
-        0.5 * (a - b.flip(dims=(0,))) for a, b in zip(out, out_flip)
+        0.25 * (a + b.flip(dims=(0,)) - c - d.flip(dims=(0,)))
+        for a, b, c, d in zip(out, out_swap, out_inv, out_both)
     ]
 
 
@@ -3774,7 +3894,7 @@ def read_input_audio(path: str, sample_rate: int) -> torch.Tensor:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="64-Band Overlapping Mel RoPE Transformer MVSEP Separator"
+        description="124-Band Trapezoidal Mel RoPE Transformer MVSEP Separator"
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--train", action="store_true")
@@ -3795,7 +3915,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--n_fft", type=int, default=2048)
     parser.add_argument("--hop_length", type=int, default=441)
     parser.add_argument("--win_length", type=int, default=2048)
-    parser.add_argument("--num_bands", type=int, default=64)
+    parser.add_argument("--num_bands", type=int, default=124)
     parser.add_argument("--segment_seconds", type=float, default=12)
     parser.add_argument(
         "--inference_overlap_seconds",
@@ -3819,7 +3939,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tta",
         action="store_true",
-        help="Enable stereo L/R + polarity flip TTA during inference/validation.",
+        help="Enable 4-way stereo L/R + polarity flip TTA during inference/validation.",
     )
 
     parser.add_argument(
@@ -3996,7 +4116,7 @@ def main() -> None:
         parameter.numel() for parameter in model.band_split.parameters()
     )
     print(
-        f"{config.num_bands}-band Overlapping Mel RoPE Transformer "
+        f"{config.num_bands}-band Trapezoidal Mel RoPE Transformer "
         f"({config.depth}x axial @ dim={config.dim}) parameters: "
         f"{parameter_count / 1e6:.2f}M (split: {split_count / 1e6:.2f}M, "
         f"encoder: {encoder_count / 1e6:.2f}M, mask head: {mask_count / 1e6:.2f}M)"
