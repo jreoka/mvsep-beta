@@ -326,7 +326,7 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         parameter.numel() for parameter in model.mask_head.parameters()
     )
     print(
-        f"{config.num_bands}-band Overlapping Mel RoPE Transformer "
+        f"{config.num_bands}-band Trapezoidal Mel RoPE Transformer "
         f"({config.depth}x axial @ dim={config.dim}) parameters: "
         f"{parameter_count / 1e6:.2f}M (split: {split_count / 1e6:.2f}M, "
         f"encoder: {encoder_count / 1e6:.2f}M, mask head: {mask_count / 1e6:.2f}M)"
@@ -543,7 +543,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tta",
         action="store_true",
-        help="Enable stereo L/R + polarity flip TTA during inference.",
+        help="Enable 4-way stereo L/R + polarity flip TTA during inference.",
     )
     parser.add_argument(
         "--compile",
