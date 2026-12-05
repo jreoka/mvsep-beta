@@ -22,13 +22,1240 @@ from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
+_USE_TRITON_KERNELS = _HAS_TRITON
+
 STEMS = ("vocals", "other")
 AUDIO_EXTENSIONS = (".wav", ".flac")
 VALIDATION_METRIC = "mean_full_track_sdr_v1"
-CHECKPOINT_FORMAT_VERSION = 8
+CHECKPOINT_FORMAT_VERSION = 9
 RUNTIME_CONFIG_FIELDS = frozenset({"use_checkpoint", "dropout", "drop_path"})
 WIDTH_BUCKET_BOUNDS = (4, 6, 8, 12, 16, 24, 36, 56, 96)
 
+
+# ---------------------------------------------------------------------------
+# Fused Triton kernels (CUDA, zero-graph-break torch.compile custom ops)
+# ---------------------------------------------------------------------------
+if _HAS_TRITON:
+
+    @triton.jit
+    def _qkv_qknorm_rope_fwd_kernel(
+        qkv_ptr,
+        wq_ptr,
+        wk_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        v_out_ptr,
+        q_rstd_ptr,
+        k_rstd_ptr,
+        stride_qkv_t,
+        stride_cos_s,
+        stride_sin_s,
+        stride_o_b,
+        stride_o_h,
+        stride_o_s,
+        stride_r_b,
+        stride_r_h,
+        stride_r_s,
+        N_TOKENS,
+        S,
+        D: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF: tl.constexpr,
+        EPS: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_HALF: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+
+        t_idx = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_idx < N_TOKENS
+        b_idx = (t_idx // S).to(tl.int64)
+        s_idx = (t_idx % S).to(tl.int64)
+        t_i64 = t_idx.to(tl.int64)
+
+        d_idx = tl.arange(0, BLOCK_HALF)
+        d_mask = d_idx < HALF
+        mask_2d = t_mask[:, None] & d_mask[None, :]
+
+        cos = tl.load(
+            cos_ptr + s_idx[:, None] * stride_cos_s + d_idx[None, :],
+            mask=mask_2d,
+            other=0.0,
+        ).to(tl.float32)
+        sin = tl.load(
+            sin_ptr + s_idx[:, None] * stride_sin_s + d_idx[None, :],
+            mask=mask_2d,
+            other=0.0,
+        ).to(tl.float32)
+
+        h_off = pid_h * HEAD_DIM
+        q_base = qkv_ptr + t_i64[:, None] * stride_qkv_t + h_off
+        q1 = tl.load(q_base + d_idx[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        q2 = tl.load(q_base + HALF + d_idx[None, :], mask=mask_2d, other=0.0).to(
+            tl.float32
+        )
+        wq1 = tl.load(wq_ptr + d_idx, mask=d_mask, other=0.0).to(tl.float32)
+        wq2 = tl.load(wq_ptr + HALF + d_idx, mask=d_mask, other=0.0).to(tl.float32)
+
+        var_q = (tl.sum(q1 * q1, axis=1) + tl.sum(q2 * q2, axis=1)) / HEAD_DIM
+        rstd_q = 1.0 / tl.sqrt(var_q + EPS)
+        qn1 = q1 * rstd_q[:, None] * wq1[None, :]
+        qn2 = q2 * rstd_q[:, None] * wq2[None, :]
+        q_rot1 = qn1 * cos - qn2 * sin
+        q_rot2 = qn2 * cos + qn1 * sin
+
+        out_off = (
+            b_idx[:, None] * stride_o_b
+            + pid_h.to(tl.int64) * stride_o_h
+            + s_idx[:, None] * stride_o_s
+        )
+        tl.store(q_out_ptr + out_off + d_idx[None, :], q_rot1, mask=mask_2d)
+        tl.store(q_out_ptr + out_off + HALF + d_idx[None, :], q_rot2, mask=mask_2d)
+
+        rstd_off = (
+            b_idx * stride_r_b
+            + pid_h.to(tl.int64) * stride_r_h
+            + s_idx * stride_r_s
+        )
+        tl.store(q_rstd_ptr + rstd_off, rstd_q, mask=t_mask)
+
+        k_base = q_base + D
+        k1 = tl.load(k_base + d_idx[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        k2 = tl.load(k_base + HALF + d_idx[None, :], mask=mask_2d, other=0.0).to(
+            tl.float32
+        )
+        wk1 = tl.load(wk_ptr + d_idx, mask=d_mask, other=0.0).to(tl.float32)
+        wk2 = tl.load(wk_ptr + HALF + d_idx, mask=d_mask, other=0.0).to(tl.float32)
+
+        var_k = (tl.sum(k1 * k1, axis=1) + tl.sum(k2 * k2, axis=1)) / HEAD_DIM
+        rstd_k = 1.0 / tl.sqrt(var_k + EPS)
+        kn1 = k1 * rstd_k[:, None] * wk1[None, :]
+        kn2 = k2 * rstd_k[:, None] * wk2[None, :]
+        k_rot1 = kn1 * cos - kn2 * sin
+        k_rot2 = kn2 * cos + kn1 * sin
+
+        tl.store(k_out_ptr + out_off + d_idx[None, :], k_rot1, mask=mask_2d)
+        tl.store(k_out_ptr + out_off + HALF + d_idx[None, :], k_rot2, mask=mask_2d)
+        tl.store(k_rstd_ptr + rstd_off, rstd_k, mask=t_mask)
+
+        v_base = q_base + 2 * D
+        v1 = tl.load(v_base + d_idx[None, :], mask=mask_2d, other=0.0)
+        v2 = tl.load(v_base + HALF + d_idx[None, :], mask=mask_2d, other=0.0)
+        tl.store(v_out_ptr + out_off + d_idx[None, :], v1, mask=mask_2d)
+        tl.store(v_out_ptr + out_off + HALF + d_idx[None, :], v2, mask=mask_2d)
+
+    @triton.jit
+    def _qkv_qknorm_rope_bwd_kernel(
+        dq_out_ptr,
+        dk_out_ptr,
+        dv_out_ptr,
+        qkv_ptr,
+        wq_ptr,
+        wk_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_rstd_ptr,
+        k_rstd_ptr,
+        dqkv_ptr,
+        partial_dwq_ptr,
+        partial_dwk_ptr,
+        stride_qkv_t,
+        stride_dqkv_t,
+        stride_cos_s,
+        stride_sin_s,
+        stride_o_b,
+        stride_o_h,
+        stride_o_s,
+        stride_r_b,
+        stride_r_h,
+        stride_r_s,
+        stride_p_t,
+        stride_p_h,
+        N_TOKENS,
+        S,
+        D: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_HALF: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+
+        t_idx = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_idx < N_TOKENS
+        b_idx = (t_idx // S).to(tl.int64)
+        s_idx = (t_idx % S).to(tl.int64)
+        t_i64 = t_idx.to(tl.int64)
+
+        d_idx = tl.arange(0, BLOCK_HALF)
+        d_mask = d_idx < HALF
+        mask_2d = t_mask[:, None] & d_mask[None, :]
+
+        cos = tl.load(
+            cos_ptr + s_idx[:, None] * stride_cos_s + d_idx[None, :],
+            mask=mask_2d,
+            other=0.0,
+        ).to(tl.float32)
+        sin = tl.load(
+            sin_ptr + s_idx[:, None] * stride_sin_s + d_idx[None, :],
+            mask=mask_2d,
+            other=0.0,
+        ).to(tl.float32)
+
+        out_off = (
+            b_idx[:, None] * stride_o_b
+            + pid_h.to(tl.int64) * stride_o_h
+            + s_idx[:, None] * stride_o_s
+        )
+        rstd_off = (
+            b_idx * stride_r_b
+            + pid_h.to(tl.int64) * stride_r_h
+            + s_idx * stride_r_s
+        )
+        h_off = pid_h * HEAD_DIM
+        q_base = qkv_ptr + t_i64[:, None] * stride_qkv_t + h_off
+        dq_base = dqkv_ptr + t_i64[:, None] * stride_dqkv_t + h_off
+        p_off = pid_t.to(tl.int64) * stride_p_t + pid_h.to(tl.int64) * stride_p_h
+
+        # --- Q backward (zero-atomic partial weight grad) ---
+        dq1 = tl.load(dq_out_ptr + out_off + d_idx[None, :], mask=mask_2d, other=0.0).to(
+            tl.float32
+        )
+        dq2 = tl.load(
+            dq_out_ptr + out_off + HALF + d_idx[None, :], mask=mask_2d, other=0.0
+        ).to(tl.float32)
+        dqn1 = dq1 * cos + dq2 * sin
+        dqn2 = dq2 * cos - dq1 * sin
+
+        q1 = tl.load(q_base + d_idx[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        q2 = tl.load(q_base + HALF + d_idx[None, :], mask=mask_2d, other=0.0).to(
+            tl.float32
+        )
+        rstd_q = tl.load(q_rstd_ptr + rstd_off, mask=t_mask, other=0.0).to(tl.float32)
+        wq1 = tl.load(wq_ptr + d_idx, mask=d_mask, other=0.0).to(tl.float32)
+        wq2 = tl.load(wq_ptr + HALF + d_idx, mask=d_mask, other=0.0).to(tl.float32)
+
+        q_hat1 = q1 * rstd_q[:, None]
+        q_hat2 = q2 * rstd_q[:, None]
+        dwq1 = tl.sum(tl.where(mask_2d, dqn1 * q_hat1, 0.0), axis=0)
+        dwq2 = tl.sum(tl.where(mask_2d, dqn2 * q_hat2, 0.0), axis=0)
+        tl.store(partial_dwq_ptr + p_off + d_idx, dwq1, mask=d_mask)
+        tl.store(partial_dwq_ptr + p_off + HALF + d_idx, dwq2, mask=d_mask)
+
+        uq1 = dqn1 * wq1[None, :]
+        uq2 = dqn2 * wq2[None, :]
+        dot_q = (tl.sum(uq1 * q_hat1, axis=1) + tl.sum(uq2 * q_hat2, axis=1)) / HEAD_DIM
+        dq_in1 = rstd_q[:, None] * (uq1 - q_hat1 * dot_q[:, None])
+        dq_in2 = rstd_q[:, None] * (uq2 - q_hat2 * dot_q[:, None])
+        tl.store(dq_base + d_idx[None, :], dq_in1, mask=mask_2d)
+        tl.store(dq_base + HALF + d_idx[None, :], dq_in2, mask=mask_2d)
+
+        # --- K backward (zero-atomic partial weight grad) ---
+        dk1 = tl.load(dk_out_ptr + out_off + d_idx[None, :], mask=mask_2d, other=0.0).to(
+            tl.float32
+        )
+        dk2 = tl.load(
+            dk_out_ptr + out_off + HALF + d_idx[None, :], mask=mask_2d, other=0.0
+        ).to(tl.float32)
+        dkn1 = dk1 * cos + dk2 * sin
+        dkn2 = dk2 * cos - dk1 * sin
+
+        k_base = q_base + D
+        dk_base = dq_base + D
+        k1 = tl.load(k_base + d_idx[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        k2 = tl.load(k_base + HALF + d_idx[None, :], mask=mask_2d, other=0.0).to(
+            tl.float32
+        )
+        rstd_k = tl.load(k_rstd_ptr + rstd_off, mask=t_mask, other=0.0).to(tl.float32)
+        wk1 = tl.load(wk_ptr + d_idx, mask=d_mask, other=0.0).to(tl.float32)
+        wk2 = tl.load(wk_ptr + HALF + d_idx, mask=d_mask, other=0.0).to(tl.float32)
+
+        k_hat1 = k1 * rstd_k[:, None]
+        k_hat2 = k2 * rstd_k[:, None]
+        dwk1 = tl.sum(tl.where(mask_2d, dkn1 * k_hat1, 0.0), axis=0)
+        dwk2 = tl.sum(tl.where(mask_2d, dkn2 * k_hat2, 0.0), axis=0)
+        tl.store(partial_dwk_ptr + p_off + d_idx, dwk1, mask=d_mask)
+        tl.store(partial_dwk_ptr + p_off + HALF + d_idx, dwk2, mask=d_mask)
+
+        uk1 = dkn1 * wk1[None, :]
+        uk2 = dkn2 * wk2[None, :]
+        dot_k = (tl.sum(uk1 * k_hat1, axis=1) + tl.sum(uk2 * k_hat2, axis=1)) / HEAD_DIM
+        dk_in1 = rstd_k[:, None] * (uk1 - k_hat1 * dot_k[:, None])
+        dk_in2 = rstd_k[:, None] * (uk2 - k_hat2 * dot_k[:, None])
+        tl.store(dk_base + d_idx[None, :], dk_in1, mask=mask_2d)
+        tl.store(dk_base + HALF + d_idx[None, :], dk_in2, mask=mask_2d)
+
+        # --- V backward (direct transpose copy) ---
+        dv_base = dq_base + 2 * D
+        dv1 = tl.load(dv_out_ptr + out_off + d_idx[None, :], mask=mask_2d, other=0.0)
+        dv2 = tl.load(
+            dv_out_ptr + out_off + HALF + d_idx[None, :], mask=mask_2d, other=0.0
+        )
+        tl.store(dv_base + d_idx[None, :], dv1, mask=mask_2d)
+        tl.store(dv_base + HALF + d_idx[None, :], dv2, mask=mask_2d)
+
+    @triton.jit
+    def _bhsd_sigmoid_gate_fwd_kernel(
+        attn_ptr,
+        gate_ptr,
+        out_ptr,
+        stride_a_b,
+        stride_a_h,
+        stride_a_s,
+        stride_g_b,
+        stride_g_s,
+        stride_o_b,
+        stride_o_s,
+        N_TOKENS,
+        S,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+
+        t_idx = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_idx < N_TOKENS
+        b_idx = (t_idx // S).to(tl.int64)
+        s_idx = (t_idx % S).to(tl.int64)
+
+        d_idx = tl.arange(0, BLOCK_D)
+        d_mask = d_idx < HEAD_DIM
+        mask_2d = t_mask[:, None] & d_mask[None, :]
+
+        a_off = (
+            b_idx[:, None] * stride_a_b
+            + pid_h.to(tl.int64) * stride_a_h
+            + s_idx[:, None] * stride_a_s
+            + d_idx[None, :]
+        )
+        h_off = pid_h * HEAD_DIM + d_idx[None, :]
+        g_off = b_idx[:, None] * stride_g_b + s_idx[:, None] * stride_g_s + h_off
+        o_off = b_idx[:, None] * stride_o_b + s_idx[:, None] * stride_o_s + h_off
+
+        a = tl.load(attn_ptr + a_off, mask=mask_2d, other=0.0).to(tl.float32)
+        g = tl.load(gate_ptr + g_off, mask=mask_2d, other=0.0).to(tl.float32)
+        tl.store(out_ptr + o_off, a * tl.sigmoid(g), mask=mask_2d)
+
+    @triton.jit
+    def _bhsd_sigmoid_gate_bwd_kernel(
+        dout_ptr,
+        attn_ptr,
+        gate_ptr,
+        dattn_ptr,
+        dgate_ptr,
+        stride_o_b,
+        stride_o_s,
+        stride_a_b,
+        stride_a_h,
+        stride_a_s,
+        stride_g_b,
+        stride_g_s,
+        stride_dg_b,
+        stride_dg_s,
+        N_TOKENS,
+        S,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+
+        t_idx = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = t_idx < N_TOKENS
+        b_idx = (t_idx // S).to(tl.int64)
+        s_idx = (t_idx % S).to(tl.int64)
+
+        d_idx = tl.arange(0, BLOCK_D)
+        d_mask = d_idx < HEAD_DIM
+        mask_2d = t_mask[:, None] & d_mask[None, :]
+
+        a_off = (
+            b_idx[:, None] * stride_a_b
+            + pid_h.to(tl.int64) * stride_a_h
+            + s_idx[:, None] * stride_a_s
+            + d_idx[None, :]
+        )
+        h_off = pid_h * HEAD_DIM + d_idx[None, :]
+        o_off = b_idx[:, None] * stride_o_b + s_idx[:, None] * stride_o_s + h_off
+        g_off = b_idx[:, None] * stride_g_b + s_idx[:, None] * stride_g_s + h_off
+        dg_off = b_idx[:, None] * stride_dg_b + s_idx[:, None] * stride_dg_s + h_off
+
+        dout = tl.load(dout_ptr + o_off, mask=mask_2d, other=0.0).to(tl.float32)
+        a = tl.load(attn_ptr + a_off, mask=mask_2d, other=0.0).to(tl.float32)
+        g = tl.load(gate_ptr + g_off, mask=mask_2d, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(g)
+        tl.store(dattn_ptr + a_off, dout * sig, mask=mask_2d)
+        tl.store(dgate_ptr + dg_off, dout * a * sig * (1.0 - sig), mask=mask_2d)
+
+    @triton.jit
+    def _dwconv_swiglu_fwd_kernel(
+        gv_ptr,
+        w_ptr,
+        b_ptr,
+        km_ptr,
+        out_ptr,
+        stride_gv_b,
+        stride_gv_s,
+        stride_w_c,
+        stride_w_k,
+        stride_km_b,
+        stride_km_s,
+        stride_o_b,
+        stride_o_s,
+        S,
+        H,
+        K: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """1-pass sliding-register-window channels-last depthwise Conv1d + SwiGLU.
+        Reads every element of `gv` exactly once (zero K-fold redundant loads).
+        """
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1)
+
+        c_idx = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        c_mask = c_idx < H
+        c_i64 = c_idx.to(tl.int64)
+
+        gv_batch = gv_ptr + pid_b * stride_gv_b
+        out_batch = out_ptr + pid_b * stride_o_b
+        km_batch = km_ptr + pid_b * stride_km_b
+        gv_s_stride = tl.full((), stride_gv_s, tl.int64)
+        o_s_stride = tl.full((), stride_o_s, tl.int64)
+        km_s_stride = tl.full((), stride_km_s, tl.int64)
+
+        bias = tl.load(b_ptr + c_idx, mask=c_mask, other=0.0).to(tl.float32)
+
+        if K == 3:
+            w0 = tl.load(w_ptr + c_i64 * stride_w_c + 0 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w1 = tl.load(w_ptr + c_i64 * stride_w_c + 1 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w2 = tl.load(w_ptr + c_i64 * stride_w_c + 2 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+
+            g_prev = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            g_curr = tl.load(gv_batch + c_idx, mask=(0 < S) & c_mask, other=0.0).to(tl.float32)
+            if HAS_MASK:
+                m0 = tl.load(km_batch, mask=(0 < S), other=0.0).to(tl.float32)
+                g_curr = g_curr * m0
+
+            for s in range(0, S):
+                s_next = s + 1
+                next_ok = s_next < S
+                g_next = tl.load(
+                    gv_batch + s_next * gv_s_stride + c_idx,
+                    mask=next_ok & c_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                if HAS_MASK:
+                    m_next = tl.load(km_batch + s_next * km_s_stride, mask=next_ok, other=0.0).to(tl.float32)
+                    g_next = g_next * m_next
+
+                c_out = g_prev * w0 + g_curr * w1 + g_next * w2 + bias
+                v_val = tl.load(
+                    gv_batch + s * gv_s_stride + H + c_idx, mask=c_mask, other=0.0
+                ).to(tl.float32)
+                tl.store(
+                    out_batch + s * o_s_stride + c_idx,
+                    c_out * tl.sigmoid(c_out) * v_val,
+                    mask=c_mask,
+                )
+                g_prev = g_curr
+                g_curr = g_next
+        else:
+            w0 = tl.load(w_ptr + c_i64 * stride_w_c + 0 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w1 = tl.load(w_ptr + c_i64 * stride_w_c + 1 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w2 = tl.load(w_ptr + c_i64 * stride_w_c + 2 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w3 = tl.load(w_ptr + c_i64 * stride_w_c + 3 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w4 = tl.load(w_ptr + c_i64 * stride_w_c + 4 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+
+            g_m2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            g_m1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            g_0 = tl.load(gv_batch + c_idx, mask=(0 < S) & c_mask, other=0.0).to(tl.float32)
+            g_p1 = tl.load(
+                gv_batch + gv_s_stride + c_idx, mask=(1 < S) & c_mask, other=0.0
+            ).to(tl.float32)
+            if HAS_MASK:
+                m0 = tl.load(km_batch, mask=(0 < S), other=0.0).to(tl.float32)
+                m1 = tl.load(km_batch + km_s_stride, mask=(1 < S), other=0.0).to(tl.float32)
+                g_0 = g_0 * m0
+                g_p1 = g_p1 * m1
+
+            for s in range(0, S):
+                s_p2 = s + 2
+                p2_ok = s_p2 < S
+                g_p2 = tl.load(
+                    gv_batch + s_p2 * gv_s_stride + c_idx,
+                    mask=p2_ok & c_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                if HAS_MASK:
+                    m_p2 = tl.load(km_batch + s_p2 * km_s_stride, mask=p2_ok, other=0.0).to(tl.float32)
+                    g_p2 = g_p2 * m_p2
+
+                c_out = g_m2 * w0 + g_m1 * w1 + g_0 * w2 + g_p1 * w3 + g_p2 * w4 + bias
+                v_val = tl.load(
+                    gv_batch + s * gv_s_stride + H + c_idx, mask=c_mask, other=0.0
+                ).to(tl.float32)
+                tl.store(
+                    out_batch + s * o_s_stride + c_idx,
+                    c_out * tl.sigmoid(c_out) * v_val,
+                    mask=c_mask,
+                )
+                g_m2 = g_m1
+                g_m1 = g_0
+                g_0 = g_p1
+                g_p1 = g_p2
+
+    @triton.jit
+    def _dwconv_swiglu_bwd_kernel(
+        dout_ptr,
+        gv_ptr,
+        w_ptr,
+        b_ptr,
+        km_ptr,
+        dgv_ptr,
+        dw_ptr,
+        db_ptr,
+        stride_o_b,
+        stride_o_s,
+        stride_gv_b,
+        stride_gv_s,
+        stride_w_c,
+        stride_w_k,
+        stride_dw_c,
+        stride_dw_k,
+        stride_km_b,
+        stride_km_s,
+        S,
+        H,
+        K: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """1-pass sliding-register-window backward for channels-last depthwise Conv1d + SwiGLU.
+        Zero intermediate `dc_buf` allocation, 1x read/write per element, and 1 atomic per (b, c_block).
+        """
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1)
+
+        c_idx = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        c_mask = c_idx < H
+        c_i64 = c_idx.to(tl.int64)
+
+        gv_batch = gv_ptr + pid_b * stride_gv_b
+        dgv_batch = dgv_ptr + pid_b * stride_gv_b
+        dout_batch = dout_ptr + pid_b * stride_o_b
+        km_batch = km_ptr + pid_b * stride_km_b
+        gv_s_stride = tl.full((), stride_gv_s, tl.int64)
+        o_s_stride = tl.full((), stride_o_s, tl.int64)
+        km_s_stride = tl.full((), stride_km_s, tl.int64)
+
+        bias = tl.load(b_ptr + c_idx, mask=c_mask, other=0.0).to(tl.float32)
+        acc_db = tl.zeros((BLOCK_C,), dtype=tl.float32)
+
+        if K == 3:
+            w0 = tl.load(w_ptr + c_i64 * stride_w_c + 0 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w1 = tl.load(w_ptr + c_i64 * stride_w_c + 1 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w2 = tl.load(w_ptr + c_i64 * stride_w_c + 2 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            acc_dw0 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            acc_dw1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            acc_dw2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+
+            g_prev = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            g_curr = tl.load(gv_batch + c_idx, mask=(0 < S) & c_mask, other=0.0).to(tl.float32)
+            m_curr = tl.load(km_batch, mask=(0 < S), other=0.0).to(tl.float32) if HAS_MASK else 1.0
+            if HAS_MASK:
+                g_curr = g_curr * m_curr
+
+            dc_prev = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            dc_curr = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            m_prev_out = 0.0
+
+            for s in range(0, S):
+                s_next = s + 1
+                next_ok = s_next < S
+                g_next = tl.load(
+                    gv_batch + s_next * gv_s_stride + c_idx,
+                    mask=next_ok & c_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                m_next = (
+                    tl.load(km_batch + s_next * km_s_stride, mask=next_ok, other=0.0).to(tl.float32)
+                    if HAS_MASK
+                    else 1.0
+                )
+                if HAS_MASK:
+                    g_next = g_next * m_next
+
+                c_out = g_prev * w0 + g_curr * w1 + g_next * w2 + bias
+                sig = tl.sigmoid(c_out)
+                silu_c = c_out * sig
+
+                v_val = tl.load(
+                    gv_batch + s * gv_s_stride + H + c_idx, mask=c_mask, other=0.0
+                ).to(tl.float32)
+                dout = tl.load(
+                    dout_batch + s * o_s_stride + c_idx, mask=c_mask, other=0.0
+                ).to(tl.float32)
+
+                tl.store(
+                    dgv_batch + s * gv_s_stride + H + c_idx,
+                    dout * silu_c,
+                    mask=c_mask,
+                )
+                dc_next = dout * v_val * sig * (1.0 + c_out * (1.0 - sig))
+                acc_db += dc_next
+                acc_dw0 += dc_next * g_prev
+                acc_dw1 += dc_next * g_curr
+                acc_dw2 += dc_next * g_next
+
+                if s >= 1:
+                    dg = dc_prev * w2 + dc_curr * w1 + dc_next * w0
+                    if HAS_MASK:
+                        dg = dg * m_prev_out
+                    tl.store(
+                        dgv_batch + (s - 1) * gv_s_stride + c_idx,
+                        dg,
+                        mask=c_mask,
+                    )
+
+                g_prev = g_curr
+                g_curr = g_next
+                dc_prev = dc_curr
+                dc_curr = dc_next
+                if HAS_MASK:
+                    m_prev_out = m_curr
+                    m_curr = m_next
+
+            if S >= 1:
+                dg_last = dc_prev * w2 + dc_curr * w1
+                if HAS_MASK:
+                    dg_last = dg_last * m_prev_out
+                tl.store(
+                    dgv_batch + (S - 1) * gv_s_stride + c_idx,
+                    dg_last,
+                    mask=c_mask,
+                )
+
+            tl.atomic_add(db_ptr + c_idx, acc_db, mask=c_mask)
+            tl.atomic_add(dw_ptr + c_i64 * stride_dw_c + 0 * stride_dw_k, acc_dw0, mask=c_mask)
+            tl.atomic_add(dw_ptr + c_i64 * stride_dw_c + 1 * stride_dw_k, acc_dw1, mask=c_mask)
+            tl.atomic_add(dw_ptr + c_i64 * stride_dw_c + 2 * stride_dw_k, acc_dw2, mask=c_mask)
+        else:
+            w0 = tl.load(w_ptr + c_i64 * stride_w_c + 0 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w1 = tl.load(w_ptr + c_i64 * stride_w_c + 1 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w2 = tl.load(w_ptr + c_i64 * stride_w_c + 2 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w3 = tl.load(w_ptr + c_i64 * stride_w_c + 3 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            w4 = tl.load(w_ptr + c_i64 * stride_w_c + 4 * stride_w_k, mask=c_mask, other=0.0).to(tl.float32)
+            acc_dw0 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            acc_dw1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            acc_dw2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            acc_dw3 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            acc_dw4 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+
+            g_m2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            g_m1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            g_0 = tl.load(gv_batch + c_idx, mask=(0 < S) & c_mask, other=0.0).to(tl.float32)
+            g_p1 = tl.load(
+                gv_batch + gv_s_stride + c_idx, mask=(1 < S) & c_mask, other=0.0
+            ).to(tl.float32)
+            m_0 = tl.load(km_batch, mask=(0 < S), other=0.0).to(tl.float32) if HAS_MASK else 1.0
+            m_p1 = (
+                tl.load(km_batch + km_s_stride, mask=(1 < S), other=0.0).to(tl.float32)
+                if HAS_MASK
+                else 1.0
+            )
+            if HAS_MASK:
+                g_0 = g_0 * m_0
+                g_p1 = g_p1 * m_p1
+
+            dc_m2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            dc_m1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            dc_0 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            dc_p1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            m_out_m2 = 0.0
+            m_out_m1 = 0.0
+
+            for s in range(0, S):
+                s_p2 = s + 2
+                p2_ok = s_p2 < S
+                g_p2 = tl.load(
+                    gv_batch + s_p2 * gv_s_stride + c_idx,
+                    mask=p2_ok & c_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                m_p2 = (
+                    tl.load(km_batch + s_p2 * km_s_stride, mask=p2_ok, other=0.0).to(tl.float32)
+                    if HAS_MASK
+                    else 1.0
+                )
+                if HAS_MASK:
+                    g_p2 = g_p2 * m_p2
+
+                c_out = g_m2 * w0 + g_m1 * w1 + g_0 * w2 + g_p1 * w3 + g_p2 * w4 + bias
+                sig = tl.sigmoid(c_out)
+                silu_c = c_out * sig
+
+                v_val = tl.load(
+                    gv_batch + s * gv_s_stride + H + c_idx, mask=c_mask, other=0.0
+                ).to(tl.float32)
+                dout = tl.load(
+                    dout_batch + s * o_s_stride + c_idx, mask=c_mask, other=0.0
+                ).to(tl.float32)
+
+                tl.store(
+                    dgv_batch + s * gv_s_stride + H + c_idx,
+                    dout * silu_c,
+                    mask=c_mask,
+                )
+                dc_p2 = dout * v_val * sig * (1.0 + c_out * (1.0 - sig))
+                acc_db += dc_p2
+                acc_dw0 += dc_p2 * g_m2
+                acc_dw1 += dc_p2 * g_m1
+                acc_dw2 += dc_p2 * g_0
+                acc_dw3 += dc_p2 * g_p1
+                acc_dw4 += dc_p2 * g_p2
+
+                if s >= 2:
+                    dg = dc_m2 * w4 + dc_m1 * w3 + dc_0 * w2 + dc_p1 * w1 + dc_p2 * w0
+                    if HAS_MASK:
+                        dg = dg * m_out_m2
+                    tl.store(
+                        dgv_batch + (s - 2) * gv_s_stride + c_idx,
+                        dg,
+                        mask=c_mask,
+                    )
+
+                g_m2 = g_m1
+                g_m1 = g_0
+                g_0 = g_p1
+                g_p1 = g_p2
+                dc_m2 = dc_m1
+                dc_m1 = dc_0
+                dc_0 = dc_p1
+                dc_p1 = dc_p2
+                if HAS_MASK:
+                    m_out_m2 = m_out_m1
+                    m_out_m1 = m_0
+                    m_0 = m_p1
+                    m_p1 = m_p2
+
+            if S >= 2:
+                dg_m2 = dc_m2 * w4 + dc_m1 * w3 + dc_0 * w2 + dc_p1 * w1
+                if HAS_MASK:
+                    dg_m2 = dg_m2 * m_out_m2
+                tl.store(
+                    dgv_batch + (S - 2) * gv_s_stride + c_idx,
+                    dg_m2,
+                    mask=c_mask,
+                )
+            if S >= 1:
+                dg_m1 = dc_m1 * w4 + dc_0 * w3 + dc_p1 * w2
+                if HAS_MASK:
+                    dg_m1 = dg_m1 * m_out_m1
+                tl.store(
+                    dgv_batch + (S - 1) * gv_s_stride + c_idx,
+                    dg_m1,
+                    mask=c_mask,
+                )
+
+            tl.atomic_add(db_ptr + c_idx, acc_db, mask=c_mask)
+            tl.atomic_add(dw_ptr + c_i64 * stride_dw_c + 0 * stride_dw_k, acc_dw0, mask=c_mask)
+            tl.atomic_add(dw_ptr + c_i64 * stride_dw_c + 1 * stride_dw_k, acc_dw1, mask=c_mask)
+            tl.atomic_add(dw_ptr + c_i64 * stride_dw_c + 2 * stride_dw_k, acc_dw2, mask=c_mask)
+            tl.atomic_add(dw_ptr + c_i64 * stride_dw_c + 3 * stride_dw_k, acc_dw3, mask=c_mask)
+            tl.atomic_add(dw_ptr + c_i64 * stride_dw_c + 4 * stride_dw_k, acc_dw4, mask=c_mask)
+
+    @torch.library.custom_op("mvsep::triton_qkv_qknorm_rope", mutates_args=())
+    def _triton_qkv_qknorm_rope_op(
+        qkv: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        num_heads: int,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, seq_len, three_d = qkv.shape
+        dim = three_d // 3
+        head_dim = dim // num_heads
+        half = head_dim // 2
+        q_out = torch.empty(
+            (batch, num_heads, seq_len, head_dim), device=qkv.device, dtype=qkv.dtype
+        )
+        k_out = torch.empty_like(q_out)
+        v_out = torch.empty_like(q_out)
+        q_rstd = torch.empty(
+            (batch, num_heads, seq_len), device=qkv.device, dtype=torch.float32
+        )
+        k_rstd = torch.empty_like(q_rstd)
+
+        cos_2d = cos.reshape(seq_len, half).contiguous()
+        sin_2d = sin.reshape(seq_len, half).contiguous()
+        wq_c = wq.contiguous()
+        wk_c = wk.contiguous()
+        if qkv.stride(-1) != 1:
+            qkv = qkv.contiguous()
+        qkv_2d = qkv.reshape(batch * seq_len, three_d)
+        n_tokens = batch * seq_len
+        block_t = 128
+        block_half = triton.next_power_of_2(half)
+        grid = (triton.cdiv(n_tokens, block_t), num_heads)
+        _qkv_qknorm_rope_fwd_kernel[grid](
+            qkv_2d,
+            wq_c,
+            wk_c,
+            cos_2d,
+            sin_2d,
+            q_out,
+            k_out,
+            v_out,
+            q_rstd,
+            k_rstd,
+            qkv_2d.stride(0),
+            cos_2d.stride(0),
+            sin_2d.stride(0),
+            q_out.stride(0),
+            q_out.stride(1),
+            q_out.stride(2),
+            q_rstd.stride(0),
+            q_rstd.stride(1),
+            q_rstd.stride(2),
+            n_tokens,
+            seq_len,
+            D=dim,
+            HEAD_DIM=head_dim,
+            HALF=half,
+            EPS=eps,
+            BLOCK_T=block_t,
+            BLOCK_HALF=block_half,
+            num_warps=4,
+            num_stages=2,
+        )
+        return q_out, k_out, v_out, q_rstd, k_rstd
+
+    @_triton_qkv_qknorm_rope_op.register_fake
+    def _(
+        qkv: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        num_heads: int,
+        eps: float,
+    ):
+        del wq, wk, cos, sin, eps
+        batch, seq_len, three_d = qkv.shape
+        head_dim = (three_d // 3) // num_heads
+        q_out = qkv.new_empty((batch, num_heads, seq_len, head_dim))
+        k_out = qkv.new_empty((batch, num_heads, seq_len, head_dim))
+        v_out = qkv.new_empty((batch, num_heads, seq_len, head_dim))
+        q_rstd = qkv.new_empty((batch, num_heads, seq_len), dtype=torch.float32)
+        k_rstd = qkv.new_empty((batch, num_heads, seq_len), dtype=torch.float32)
+        return q_out, k_out, v_out, q_rstd, k_rstd
+
+    @torch.library.custom_op("mvsep::triton_qkv_qknorm_rope_bwd", mutates_args=())
+    def _triton_qkv_qknorm_rope_bwd_op(
+        dq_out: torch.Tensor,
+        dk_out: torch.Tensor,
+        dv_out: torch.Tensor,
+        qkv: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        q_rstd: torch.Tensor,
+        k_rstd: torch.Tensor,
+        num_heads: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, seq_len, three_d = qkv.shape
+        dim = three_d // 3
+        head_dim = dim // num_heads
+        half = head_dim // 2
+
+        dq_c = dq_out.contiguous()
+        dk_c = dk_out.contiguous()
+        dv_c = dv_out.contiguous()
+        cos_2d = cos.reshape(seq_len, half).contiguous()
+        sin_2d = sin.reshape(seq_len, half).contiguous()
+        wq_c = wq.contiguous()
+        wk_c = wk.contiguous()
+        if qkv.stride(-1) != 1:
+            qkv = qkv.contiguous()
+        qkv_2d = qkv.reshape(batch * seq_len, three_d)
+
+        n_tokens = batch * seq_len
+        block_t = 128
+        grid_t = triton.cdiv(n_tokens, block_t)
+        dqkv = torch.empty((batch, seq_len, three_d), device=qkv.device, dtype=qkv.dtype)
+        dqkv_2d = dqkv.reshape(batch * seq_len, three_d)
+        partial_dwq = torch.empty(
+            (grid_t, num_heads, head_dim), device=qkv.device, dtype=torch.float32
+        )
+        partial_dwk = torch.empty_like(partial_dwq)
+
+        block_half = triton.next_power_of_2(half)
+        grid = (grid_t, num_heads)
+        _qkv_qknorm_rope_bwd_kernel[grid](
+            dq_c,
+            dk_c,
+            dv_c,
+            qkv_2d,
+            wq_c,
+            wk_c,
+            cos_2d,
+            sin_2d,
+            q_rstd,
+            k_rstd,
+            dqkv_2d,
+            partial_dwq,
+            partial_dwk,
+            qkv_2d.stride(0),
+            dqkv_2d.stride(0),
+            cos_2d.stride(0),
+            sin_2d.stride(0),
+            dq_c.stride(0),
+            dq_c.stride(1),
+            dq_c.stride(2),
+            q_rstd.stride(0),
+            q_rstd.stride(1),
+            q_rstd.stride(2),
+            partial_dwq.stride(0),
+            partial_dwq.stride(1),
+            n_tokens,
+            seq_len,
+            D=dim,
+            HEAD_DIM=head_dim,
+            HALF=half,
+            BLOCK_T=block_t,
+            BLOCK_HALF=block_half,
+            num_warps=4,
+            num_stages=2,
+        )
+        dwq = partial_dwq.sum(dim=(0, 1)).to(dtype=wq.dtype)
+        dwk = partial_dwk.sum(dim=(0, 1)).to(dtype=wk.dtype)
+        return dqkv, dwq, dwk
+
+    @_triton_qkv_qknorm_rope_bwd_op.register_fake
+    def _(
+        dq_out: torch.Tensor,
+        dk_out: torch.Tensor,
+        dv_out: torch.Tensor,
+        qkv: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        q_rstd: torch.Tensor,
+        k_rstd: torch.Tensor,
+        num_heads: int,
+    ):
+        del dq_out, dk_out, dv_out, cos, sin, q_rstd, k_rstd, num_heads
+        return (
+            torch.empty_like(qkv),
+            torch.empty_like(wq),
+            torch.empty_like(wk),
+        )
+
+    def _qkv_qknorm_rope_setup_context(ctx, inputs, output):
+        qkv, wq, wk, cos, sin, num_heads, _eps = inputs
+        _q_out, _k_out, _v_out, q_rstd, k_rstd = output
+        ctx.save_for_backward(qkv, wq, wk, cos, sin, q_rstd, k_rstd)
+        ctx.num_heads = num_heads
+
+    def _qkv_qknorm_rope_backward(ctx, dq_out, dk_out, dv_out, _dq_rstd, _dk_rstd):
+        qkv, wq, wk, cos, sin, q_rstd, k_rstd = ctx.saved_tensors
+        dqkv, dwq, dwk = _triton_qkv_qknorm_rope_bwd_op(
+            dq_out,
+            dk_out,
+            dv_out,
+            qkv,
+            wq,
+            wk,
+            cos,
+            sin,
+            q_rstd,
+            k_rstd,
+            ctx.num_heads,
+        )
+        return dqkv, dwq, dwk, None, None, None, None
+
+    _triton_qkv_qknorm_rope_op.register_autograd(
+        _qkv_qknorm_rope_backward,
+        setup_context=_qkv_qknorm_rope_setup_context,
+    )
+
+    @torch.library.custom_op("mvsep::triton_bhsd_sigmoid_gate", mutates_args=())
+    def _triton_bhsd_sigmoid_gate_op(
+        attn: torch.Tensor,
+        gate: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, num_heads, seq_len, head_dim = attn.shape
+        dim = num_heads * head_dim
+        if attn.stride(-1) != 1:
+            attn = attn.contiguous()
+        if gate.stride(-1) != 1:
+            gate = gate.contiguous()
+        out = torch.empty((batch, seq_len, dim), device=attn.device, dtype=attn.dtype)
+        n_tokens = batch * seq_len
+        block_t = 128
+        block_d = triton.next_power_of_2(head_dim)
+        grid = (triton.cdiv(n_tokens, block_t), num_heads)
+        _bhsd_sigmoid_gate_fwd_kernel[grid](
+            attn,
+            gate,
+            out,
+            attn.stride(0),
+            attn.stride(1),
+            attn.stride(2),
+            gate.stride(0),
+            gate.stride(1),
+            out.stride(0),
+            out.stride(1),
+            n_tokens,
+            seq_len,
+            HEAD_DIM=head_dim,
+            BLOCK_T=block_t,
+            BLOCK_D=block_d,
+            num_warps=4,
+            num_stages=2,
+        )
+        return out
+
+    @_triton_bhsd_sigmoid_gate_op.register_fake
+    def _(attn: torch.Tensor, gate: torch.Tensor):
+        del gate
+        batch, num_heads, seq_len, head_dim = attn.shape
+        return attn.new_empty((batch, seq_len, num_heads * head_dim))
+
+    @torch.library.custom_op("mvsep::triton_bhsd_sigmoid_gate_bwd", mutates_args=())
+    def _triton_bhsd_sigmoid_gate_bwd_op(
+        dout: torch.Tensor,
+        attn: torch.Tensor,
+        gate: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, num_heads, seq_len, head_dim = attn.shape
+        if attn.stride(-1) != 1:
+            attn = attn.contiguous()
+        if gate.stride(-1) != 1:
+            gate = gate.contiguous()
+        dout_c = dout.contiguous()
+        dattn = torch.empty_like(attn)
+        dgate = torch.empty(
+            (batch, seq_len, num_heads * head_dim), device=gate.device, dtype=gate.dtype
+        )
+        n_tokens = batch * seq_len
+        block_t = 128
+        block_d = triton.next_power_of_2(head_dim)
+        grid = (triton.cdiv(n_tokens, block_t), num_heads)
+        _bhsd_sigmoid_gate_bwd_kernel[grid](
+            dout_c,
+            attn,
+            gate,
+            dattn,
+            dgate,
+            dout_c.stride(0),
+            dout_c.stride(1),
+            attn.stride(0),
+            attn.stride(1),
+            attn.stride(2),
+            gate.stride(0),
+            gate.stride(1),
+            dgate.stride(0),
+            dgate.stride(1),
+            n_tokens,
+            seq_len,
+            HEAD_DIM=head_dim,
+            BLOCK_T=block_t,
+            BLOCK_D=block_d,
+            num_warps=4,
+            num_stages=2,
+        )
+        return dattn, dgate
+
+    @_triton_bhsd_sigmoid_gate_bwd_op.register_fake
+    def _(dout: torch.Tensor, attn: torch.Tensor, gate: torch.Tensor):
+        del dout
+        return torch.empty_like(attn), torch.empty_like(gate)
+
+    def _bhsd_sigmoid_gate_setup_context(ctx, inputs, output):
+        del output
+        attn, gate = inputs
+        ctx.save_for_backward(attn, gate)
+
+    def _bhsd_sigmoid_gate_backward(ctx, dout):
+        attn, gate = ctx.saved_tensors
+        return _triton_bhsd_sigmoid_gate_bwd_op(dout, attn, gate)
+
+    _triton_bhsd_sigmoid_gate_op.register_autograd(
+        _bhsd_sigmoid_gate_backward,
+        setup_context=_bhsd_sigmoid_gate_setup_context,
+    )
+
+    @torch.library.custom_op("mvsep::triton_dwconv_swiglu", mutates_args=())
+    def _triton_dwconv_swiglu_op(
+        gv: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        key_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        batch, seq_len, two_h = gv.shape
+        hidden = two_h // 2
+        k_size = weight.shape[-1]
+        gv_c = gv.contiguous()
+        w_2d = weight.reshape(hidden, k_size).contiguous()
+        b_c = bias.contiguous()
+        has_mask = key_mask is not None
+        km_c = (
+            key_mask.to(dtype=torch.float32).contiguous()
+            if has_mask
+            else gv_c.new_empty((1, 1), dtype=torch.float32)
+        )
+        out = torch.empty((batch, seq_len, hidden), device=gv.device, dtype=gv.dtype)
+        block_c = 64
+        grid = (batch, triton.cdiv(hidden, block_c))
+        _dwconv_swiglu_fwd_kernel[grid](
+            gv_c,
+            w_2d,
+            b_c,
+            km_c,
+            out,
+            gv_c.stride(0),
+            gv_c.stride(1),
+            w_2d.stride(0),
+            w_2d.stride(1),
+            km_c.stride(0),
+            km_c.stride(1),
+            out.stride(0),
+            out.stride(1),
+            seq_len,
+            hidden,
+            K=k_size,
+            HAS_MASK=has_mask,
+            BLOCK_C=block_c,
+            num_warps=2,
+            num_stages=2,
+        )
+        return out
+
+    @_triton_dwconv_swiglu_op.register_fake
+    def _(
+        gv: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        key_mask: torch.Tensor | None,
+    ):
+        del weight, bias, key_mask
+        batch, seq_len, two_h = gv.shape
+        return gv.new_empty((batch, seq_len, two_h // 2))
+
+    @torch.library.custom_op("mvsep::triton_dwconv_swiglu_bwd", mutates_args=())
+    def _triton_dwconv_swiglu_bwd_op(
+        dout: torch.Tensor,
+        gv: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        key_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, seq_len, two_h = gv.shape
+        hidden = two_h // 2
+        k_size = weight.shape[-1]
+        dout_c = dout.contiguous()
+        gv_c = gv.contiguous()
+        w_2d = weight.reshape(hidden, k_size).contiguous()
+        b_c = bias.contiguous()
+        has_mask = key_mask is not None
+        km_c = (
+            key_mask.to(dtype=torch.float32).contiguous()
+            if has_mask
+            else gv_c.new_empty((1, 1), dtype=torch.float32)
+        )
+
+        dgv = torch.empty_like(gv_c)
+        dw = torch.zeros((hidden, k_size), device=gv.device, dtype=torch.float32)
+        db = torch.zeros((hidden,), device=gv.device, dtype=torch.float32)
+
+        block_c = 64
+        grid = (batch, triton.cdiv(hidden, block_c))
+        _dwconv_swiglu_bwd_kernel[grid](
+            dout_c,
+            gv_c,
+            w_2d,
+            b_c,
+            km_c,
+            dgv,
+            dw,
+            db,
+            dout_c.stride(0),
+            dout_c.stride(1),
+            gv_c.stride(0),
+            gv_c.stride(1),
+            w_2d.stride(0),
+            w_2d.stride(1),
+            dw.stride(0),
+            dw.stride(1),
+            km_c.stride(0),
+            km_c.stride(1),
+            seq_len,
+            hidden,
+            K=k_size,
+            HAS_MASK=has_mask,
+            BLOCK_C=block_c,
+            num_warps=2,
+            num_stages=2,
+        )
+        return (
+            dgv,
+            dw.reshape_as(weight).to(dtype=weight.dtype),
+            db.to(dtype=bias.dtype),
+        )
+
+    @_triton_dwconv_swiglu_bwd_op.register_fake
+    def _(
+        dout: torch.Tensor,
+        gv: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        key_mask: torch.Tensor | None,
+    ):
+        del dout, key_mask
+        return (
+            torch.empty_like(gv),
+            torch.empty_like(weight),
+            torch.empty_like(bias),
+        )
+
+    def _dwconv_swiglu_setup_context(ctx, inputs, output):
+        del output
+        gv, weight, bias, key_mask = inputs
+        ctx.save_for_backward(gv, weight, bias, key_mask)
+
+    def _dwconv_swiglu_backward(ctx, dout):
+        gv, weight, bias, key_mask = ctx.saved_tensors
+        dgv, dw, db = _triton_dwconv_swiglu_bwd_op(dout, gv, weight, bias, key_mask)
+        return dgv, dw, db, None
+
+    _triton_dwconv_swiglu_op.register_autograd(
+        _dwconv_swiglu_backward,
+        setup_context=_dwconv_swiglu_setup_context,
+    )
 
 @dataclass
 class ModelConfig:
@@ -42,11 +1269,11 @@ class ModelConfig:
     dim: int = 256
     depth: int = 14
     num_heads: int = 8
-    ffn_mult: float = 3.5
+    ffn_mult: float = 3.0
     dropout: float = 0.0
     drop_path: float = 0.02
     use_checkpoint: bool = True
-    architecture: str = "mel124_trap_df3_ls_roformer_v8"
+    architecture: str = "mel124_trap_df3_ls_roformer_v9"
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
@@ -80,7 +1307,7 @@ class ModelConfig:
             raise ValueError("drop_path must be in [0, 1).")
         if self.num_bands != 124:
             raise ValueError(f"This architecture requires num_bands=124, got {self.num_bands}.")
-        if self.architecture != "mel124_trap_df3_ls_roformer_v8":
+        if self.architecture != "mel124_trap_df3_ls_roformer_v9":
             raise ValueError(f"Unsupported architecture {self.architecture!r}.")
 
 
@@ -230,15 +1457,6 @@ def build_overlapping_mel_bands(
     narrow edge crossfade and an exact partition of unity over all
     `n_fft // 2 + 1` STFT bins:
         sum_{k: f in band_k} w_{k, f} == 1.0  for every bin f.
-
-    Key properties:
-    - Partitions `[0, freq_bins)` into disjoint vocal-focused Mel-interpolated
-      base intervals (width >= 2 bins whenever feasible).
-    - Applies a symmetric linear crossfade of `h` bins on each side of every
-      interior boundary (`h = clamp(round(overlap_frac * min_adj), 1, max_edge_bins)`
-      and `h <= min_adj // 2`), giving a 2-bin crossfade on narrow low-frequency
-      bands and ~20% (up to 8 bins/side) on wider bands while keeping flat
-      unity interiors and avoiding full-triangle width bloat.
     """
     freq_bins = n_fft // 2 + 1
     if num_bands < 2 or num_bands > freq_bins:
@@ -247,8 +1465,6 @@ def build_overlapping_mel_bands(
         )
 
     nyquist = 0.5 * sample_rate
-    # Vocal-focused BS-style zone density interpolated smoothly in Mel space:
-    # 0-300Hz (11%), 300-1kHz (20%), 1-4kHz (39%), 4-8kHz (16%), 8-16kHz (11%), 16kHz-Nyq (3%)
     knots_frac = np.array(
         [0.00, 0.11, 0.31, 0.70, 0.86, 0.97, 1.00], dtype=np.float64
     )
@@ -380,7 +1596,7 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("_cos_cached", torch.empty(0), persistent=False)
         self.register_buffer("_sin_cached", torch.empty(0), persistent=False)
 
-    def _get_cos_sin(
+    def get_cos_sin(
         self,
         seq_len: int,
         device: torch.device,
@@ -412,8 +1628,11 @@ class RotaryEmbedding(nn.Module):
         self,
         q: torch.Tensor,
         k: torch.Tensor,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        cos, sin = self._get_cos_sin(q.shape[2], q.device, q.dtype)
+        if cos is None or sin is None:
+            cos, sin = self.get_cos_sin(q.shape[2], q.device, q.dtype)
         q1, q2 = q.chunk(2, dim=-1)
         k1, k2 = k.chunk(2, dim=-1)
         q_rot = torch.cat((q1 * cos - q2 * sin, q2 * cos + q1 * sin), dim=-1)
@@ -422,13 +1641,16 @@ class RotaryEmbedding(nn.Module):
 
 
 class GatedRoPEBlock(nn.Module):
-    """RoPE Transformer block: QK-RMSNorm + Gated SDPA + Conv-SwiGLU FFN."""
+    """RoPE Transformer block: QK-RMSNorm + Gated SDPA + Conv-SwiGLU FFN.
+    Uses fused Triton kernels on CUDA when available for QK-RMSNorm+RoPE+transpose,
+    BHSD->BSHD sigmoid gating, and channels-last depthwise Conv1d+SwiGLU.
+    """
 
     def __init__(
         self,
         dim: int,
         num_heads: int = 8,
-        ffn_mult: float = 3.5,
+        ffn_mult: float = 3.0,
         rope_base: float = 10_000.0,
         ffn_kernel_size: int = 3,
         dropout: float = 0.0,
@@ -438,6 +1660,7 @@ class GatedRoPEBlock(nn.Module):
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
+        self.ffn_kernel_size = ffn_kernel_size
         self.dropout = dropout
         ffn_hidden = max(64, int(round(dim * ffn_mult / 64.0)) * 64)
 
@@ -470,7 +1693,6 @@ class GatedRoPEBlock(nn.Module):
         for proj in (self.qkvg_proj, self.ffn_in, self.attn_out):
             nn.init.normal_(proj.weight, std=in_std)
         nn.init.normal_(self.ffn_out.weight, std=1.0 / math.sqrt(self.ffn_out.in_features))
-        # Delta-init depthwise conv so Conv-SwiGLU starts as exact SwiGLU
         nn.init.zeros_(self.ffn_dwconv.weight)
         self.ffn_dwconv.weight.data[:, 0, self.ffn_dwconv.kernel_size[0] // 2] = 1.0
         nn.init.zeros_(self.ffn_dwconv.bias)
@@ -479,21 +1701,50 @@ class GatedRoPEBlock(nn.Module):
         self,
         x: torch.Tensor,
         key_mask: torch.Tensor | None = None,
+        rope_cos: torch.Tensor | None = None,
+        rope_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_eff, seq_len, dim = x.shape
 
         h = self.attn_norm(x)
-        q, k, v, attn_gate = self.qkvg_proj(h).chunk(4, dim=-1)
-        q = self.q_norm(
-            q.reshape(batch_eff, seq_len, self.num_heads, self.head_dim)
-        ).transpose(1, 2)
-        k = self.k_norm(
-            k.reshape(batch_eff, seq_len, self.num_heads, self.head_dim)
-        ).transpose(1, 2)
-        v = v.reshape(batch_eff, seq_len, self.num_heads, self.head_dim).transpose(
-            1, 2
+        qkvg = self.qkvg_proj(h)
+        if rope_cos is None or rope_sin is None:
+            rope_cos, rope_sin = self.rope.get_cos_sin(seq_len, qkvg.device, qkvg.dtype)
+
+        use_triton = (
+            _USE_TRITON_KERNELS
+            and _HAS_TRITON
+            and qkvg.is_cuda
+            and self.head_dim <= 256
         )
-        q, k = self.rope(q, k)
+        if use_triton:
+            eps = (
+                float(self.q_norm.eps)
+                if self.q_norm.eps is not None
+                else float(torch.finfo(qkvg.dtype).eps)
+            )
+            q, k, v, _, _ = _triton_qkv_qknorm_rope_op(
+                qkvg[..., : 3 * dim],
+                self.q_norm.weight,
+                self.k_norm.weight,
+                rope_cos,
+                rope_sin,
+                self.num_heads,
+                eps,
+            )
+            attn_gate = qkvg[..., 3 * dim :]
+        else:
+            q, k, v, attn_gate = qkvg.chunk(4, dim=-1)
+            q = self.q_norm(
+                q.reshape(batch_eff, seq_len, self.num_heads, self.head_dim)
+            ).transpose(1, 2)
+            k = self.k_norm(
+                k.reshape(batch_eff, seq_len, self.num_heads, self.head_dim)
+            ).transpose(1, 2)
+            v = v.reshape(batch_eff, seq_len, self.num_heads, self.head_dim).transpose(
+                1, 2
+            )
+            q, k = self.rope(q, k, rope_cos, rope_sin)
 
         attn_p = self.dropout if self.training else 0.0
         attn_mask = None
@@ -506,16 +1757,32 @@ class GatedRoPEBlock(nn.Module):
             attn_mask=attn_mask,
             dropout_p=attn_p,
         )
-        attn = attn.transpose(1, 2).reshape(batch_eff, seq_len, dim)
-        attn = attn * torch.sigmoid(attn_gate)
+        if use_triton:
+            attn = _triton_bhsd_sigmoid_gate_op(attn, attn_gate)
+        else:
+            attn = attn.transpose(1, 2).reshape(batch_eff, seq_len, dim)
+            attn = attn * torch.sigmoid(attn_gate)
         x = x + self.drop(self.attn_out(attn) * self.ls_attn.to(dtype=x.dtype))
 
         h = self.ffn_norm(x)
-        ffn_gate, ffn_val = self.ffn_in(h).chunk(2, dim=-1)
-        if key_mask is not None:
-            ffn_gate = ffn_gate * key_mask.to(dtype=ffn_gate.dtype).unsqueeze(-1)
-        ffn_gate = self.ffn_dwconv(ffn_gate.transpose(1, 2)).transpose(1, 2)
-        ffn = F.silu(ffn_gate) * ffn_val
+        ffn_gv = self.ffn_in(h)
+        if (
+            use_triton
+            and self.ffn_kernel_size in (3, 5)
+            and self.ffn_dwconv.bias is not None
+        ):
+            ffn = _triton_dwconv_swiglu_op(
+                ffn_gv,
+                self.ffn_dwconv.weight,
+                self.ffn_dwconv.bias,
+                key_mask,
+            )
+        else:
+            ffn_gate, ffn_val = ffn_gv.chunk(2, dim=-1)
+            if key_mask is not None:
+                ffn_gate = ffn_gate * key_mask.to(dtype=ffn_gate.dtype).unsqueeze(-1)
+            ffn_gate = self.ffn_dwconv(ffn_gate.transpose(1, 2)).transpose(1, 2)
+            ffn = F.silu(ffn_gate) * ffn_val
         x = x + self.drop(self.ffn_out(self.drop(ffn)) * self.ls_ffn.to(dtype=x.dtype))
         return x
 
@@ -600,7 +1867,6 @@ class RoFormerEncoder(nn.Module):
             )
             for _ in range(config.depth)
         )
-        # Learned depth-wise readout initialized toward the final layer
         init_logits = torch.zeros(config.depth, dtype=torch.float32)
         init_logits[-1] = 2.0
         self.layer_mix_logits = nn.Parameter(init_logits)
@@ -625,11 +1891,12 @@ class RoFormerEncoder(nn.Module):
         x: torch.Tensor,
         use_checkpoint: bool,
         mask: torch.Tensor | None = None,
+        rope_cos: torch.Tensor | None = None,
+        rope_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        args = (x,) if mask is None else (x, mask)
         if not use_checkpoint:
-            return module(*args)
-        return checkpoint(module, *args, use_reentrant=False)
+            return module(x, mask, rope_cos, rope_sin)
+        return checkpoint(module, x, mask, rope_cos, rope_sin, use_reentrant=False)
 
     def _drop_keep_mask(
         self,
@@ -681,6 +1948,14 @@ class RoFormerEncoder(nn.Module):
             dtype=x.dtype
         )
 
+        # Precompute RoPE cos/sin once per axis instead of 28x across blocks
+        freq_cos, freq_sin = self.freq_layers[0].rope.get_cos_sin(
+            bands, x.device, x.dtype
+        )
+        time_cos, time_sin = self.time_layers[0].rope.get_cos_sin(
+            frames, x.device, x.dtype
+        )
+
         x_skip = x
         h = x
         h_agg: torch.Tensor | None = None
@@ -691,19 +1966,23 @@ class RoFormerEncoder(nn.Module):
             keep_f = self._drop_keep_mask(batch, p_freq, h.device, h.dtype)
             if not (isinstance(keep_f, float) and keep_f == 0.0):
                 freq_in = h.reshape(batch * frames, bands, dim)
-                freq_out = self._run_module(freq_layer, freq_in, should_checkpoint)
+                freq_out = self._run_module(
+                    freq_layer, freq_in, should_checkpoint, None, freq_cos, freq_sin
+                )
                 freq_out = freq_out.reshape(batch, frames, bands, dim)
                 h = freq_out if keep_f is None else h + (freq_out - h) * keep_f
 
             p_time = self.drop_path * (2 * layer_idx + 1) / total_blocks
             keep_t = self._drop_keep_mask(batch, p_time, h.device, h.dtype)
             if not (isinstance(keep_t, float) and keep_t == 0.0):
-                time_in = h.permute(0, 2, 1, 3).reshape(batch * bands, frames, dim)
+                time_in = h.transpose(1, 2).reshape(batch * bands, frames, dim)
                 time_out = self._run_module(
-                    time_layer, time_in, should_checkpoint, t_mask
+                    time_layer, time_in, should_checkpoint, t_mask, time_cos, time_sin
                 )
-                time_out = time_out.reshape(batch, bands, frames, dim).permute(
-                    0, 2, 1, 3
+                time_out = (
+                    time_out.reshape(batch, bands, frames, dim)
+                    .transpose(1, 2)
+                    .contiguous()
                 )
                 h = time_out if keep_t is None else h + (time_out - h) * keep_t
 
@@ -721,8 +2000,6 @@ class RoFormerEncoder(nn.Module):
 class MelBandInputGroup(nn.Module):
     """Padded width-bucketed flat-top trapezoidal Mel-band input projection with
     window-weighted stereo spatial cues (M/S ratio, ILD, complex coherence).
-    Bucketing bands into a handful of padded widths eliminates dozens of small
-    per-width kernel launches while preserving exact per-band RMS normalization.
     """
 
     def __init__(
@@ -796,19 +2073,21 @@ class MelBandInputGroup(nn.Module):
         self,
         real_imag: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # real_imag: [B, T, F, C=2, 2] -> gathered: [B, T, N_group, W_pad, 2, 2]
+        batch, frames = real_imag.shape[0], real_imag.shape[1]
         gathered = real_imag[:, :, self.freq_indices].float()
-        vmask = self.valid_mask[None, None]  # [1, 1, N_group, W_pad]
-        w = self.bin_weights[None, None]  # [1, 1, N_group, W_pad] (0 on padding)
-        inv_w_sum = (1.0 / self.weight_sum)[None, None]  # [1, 1, N_group]
+        vmask = self.valid_mask[None, None]
+        w = self.bin_weights[None, None]
+        inv_w_sum = (1.0 / self.weight_sum)[None, None]
 
         left_r = gathered[..., 0, 0]
         left_i = gathered[..., 0, 1]
         right_r = gathered[..., 1, 0]
         right_i = gathered[..., 1, 1]
 
-        left_pow = ((left_r.square() + left_i.square()) * w).sum(dim=-1)
-        right_pow = ((right_r.square() + right_i.square()) * w).sum(dim=-1)
+        left_sq = left_r.square() + left_i.square()
+        right_sq = right_r.square() + right_i.square()
+        left_pow = (left_sq * w).sum(dim=-1)
+        right_pow = (right_sq * w).sum(dim=-1)
         cross_r = ((left_r * right_r + left_i * right_i) * w).sum(dim=-1)
         cross_i = ((left_i * right_r - left_r * right_i) * w).sum(dim=-1)
 
@@ -829,29 +2108,28 @@ class MelBandInputGroup(nn.Module):
             (ms_log_ratio, lr_log_ratio, coh_real, coh_imag), dim=-1
         )
 
-        # Phase-preserving power compression (|X|^0.5) so quiet vocal harmonics
-        # are not crushed by loud transients inside wider bands before RMS norm
-        bin_pow = gathered[..., 0].square() + gathered[..., 1].square()
-        comp_gathered = gathered * (bin_pow + 1e-10).pow(-0.25)[..., None]
+        # Reuse left_sq / right_sq for phase-preserving power compression (|X|^0.5)
+        bin_pow = torch.stack((left_sq, right_sq), dim=-1)
+        comp_scale = (bin_pow + 1e-10).pow(-0.25)
+        comp_gathered = gathered * comp_scale[..., None]
 
-        # Exact unpadded RMS normalization over valid bins only
-        raw_total = (
-            (comp_gathered[..., 0].square() + comp_gathered[..., 1].square()).sum(dim=-1)
-            * vmask
-        ).sum(dim=-1)
+        # |comp_gathered|^2 == bin_pow * (bin_pow + 1e-10)^(-0.5)
+        comp_pow_sum = (bin_pow * comp_scale.square()).sum(dim=-1)
+        raw_total = (comp_pow_sum * vmask).sum(dim=-1)
         raw_mean_sq = (
             raw_total / self.valid_feature_widths[None, None]
         ).unsqueeze(-1)
 
         features = (comp_gathered * vmask[..., None, None]).reshape(
-            comp_gathered.shape[0],
-            comp_gathered.shape[1],
-            self.num_group_bands,
-            self.feature_width,
+            batch, frames, self.num_group_bands, self.feature_width
         )
         features = features * torch.rsqrt(raw_mean_sq + 1e-7)
         features = features * self.gamma[None, None].float()
 
+        # Direct bmm over [N_group, B*T, feature_width] avoids einsum dispatch overhead
+        feat_n = features.permute(2, 0, 1, 3).reshape(
+            self.num_group_bands, batch * frames, self.feature_width
+        )
         device_type = features.device.type
         no_autocast = (
             torch.amp.autocast(device_type=device_type, enabled=False)
@@ -859,9 +2137,12 @@ class MelBandInputGroup(nn.Module):
             else contextlib.nullcontext()
         )
         with no_autocast:
-            tokens = torch.einsum(
-                "btni,nid->btnd", features.float(), self.weight.float()
-            ) + self.bias.float()
+            tokens_n = torch.bmm(feat_n.float(), self.weight.float()) + self.bias[
+                :, None, :
+            ].float()
+        tokens = tokens_n.reshape(
+            self.num_group_bands, batch, frames, -1
+        ).permute(1, 2, 0, 3)
         if torch.is_autocast_enabled(tokens.device.type):
             tokens = tokens.to(torch.get_autocast_dtype(tokens.device.type))
 
@@ -871,14 +2152,7 @@ class MelBandInputGroup(nn.Module):
 
 class MelBandSplit(nn.Module):
     """Overlapping Mel-Scale BandSplit with 7-feature Stereo + Local-Energy FiLM
-    conditioning:
-      1. spectral_relative (band log-RMS vs current frame log-RMS)
-      2. temporal_relative (frame log-RMS vs strictly local 2s anchor)
-      3. band_temporal_relative (band log-RMS vs this band's local 2s anchor)
-      4. ms_log_ratio (Mid/Side log-energy ratio)
-      5. lr_log_ratio (Left/Right ILD log-energy balance)
-      6. coh_real (in-phase L/R coherence)
-      7. coh_imag (quadrature IPD L/R coherence)
+    conditioning.
     """
 
     SPATIAL_ENERGY_DIM = 7
@@ -901,14 +2175,12 @@ class MelBandSplit(nn.Module):
             MelBandInputGroup(config, bands, ids, padded_width)
             for padded_width, ids in sorted(grouped_ids.items())
         )
-        self.register_buffer(
-            "band_effective_bins",
-            torch.tensor(
-                [sum(spec.weights) for spec in bands],
-                dtype=torch.float32,
-            ),
-            persistent=False,
+        eff_bins = torch.tensor(
+            [sum(spec.weights) for spec in bands],
+            dtype=torch.float32,
         )
+        self.register_buffer("band_effective_bins", eff_bins, persistent=False)
+        self._inv_eff_bins_sum = 1.0 / float(eff_bins.sum().item())
 
         freq_bins = config.n_fft // 2 + 1
         nyquist = 0.5 * config.sample_rate
@@ -933,26 +2205,24 @@ class MelBandSplit(nn.Module):
         )
         nn.init.normal_(self.metadata_proj[-1].weight, std=0.01)
 
-        cue_hidden = 32
-        self.cue_fc1_w = nn.Parameter(
-            torch.empty(self.num_bands, self.SPATIAL_ENERGY_DIM, cue_hidden)
+        cue_hidden = 64
+        self.cue_mlp = nn.Sequential(
+            nn.Linear(self.SPATIAL_ENERGY_DIM, cue_hidden),
+            nn.SiLU(),
+            nn.Linear(cue_hidden, config.dim * 2),
         )
-        self.cue_fc1_b = nn.Parameter(torch.zeros(self.num_bands, cue_hidden))
-        self.cue_fc2_w = nn.Parameter(
-            torch.empty(self.num_bands, cue_hidden, config.dim * 2)
+        nn.init.normal_(
+            self.cue_mlp[0].weight, std=1.0 / math.sqrt(self.SPATIAL_ENERGY_DIM)
         )
-        self.cue_fc2_b = nn.Parameter(torch.zeros(self.num_bands, config.dim * 2))
-        nn.init.normal_(self.cue_fc1_w, std=1.0 / math.sqrt(self.SPATIAL_ENERGY_DIM))
-        nn.init.normal_(self.cue_fc2_w, std=0.02)
+        nn.init.zeros_(self.cue_mlp[0].bias)
+        nn.init.normal_(self.cue_mlp[2].weight, std=0.02)
+        nn.init.zeros_(self.cue_mlp[2].bias)
 
     def _local_temporal_anchor(
         self,
         log_rms: torch.Tensor,
         frame_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Strictly local shift-invariant ~2.0s temporal anchor along time dim=1
-        for `log_rms` of shape `[B, T, K]`. Avoids chunk-global `amax` coupling.
-        """
         frames = log_rms.shape[1]
         clamped = log_rms.clamp_min(-9.0)
         if frame_mask is not None:
@@ -1015,14 +2285,18 @@ class MelBandSplit(nn.Module):
         log_rms = 0.5 * torch.log(band_power + 1e-7)
         eff_bins = self.band_effective_bins.to(dtype=band_power.dtype)
         frame_power = (
-            band_power * eff_bins[None, None]
-        ).sum(dim=2, keepdim=True) / eff_bins.sum()
+            (band_power * eff_bins[None, None]).sum(dim=2, keepdim=True)
+            * self._inv_eff_bins_sum
+        )
         frame_log_rms = 0.5 * torch.log(frame_power + 1e-7)
 
         spectral_relative = (log_rms - frame_log_rms).clamp(-10.0, 10.0)
-        frame_anchor = self._local_temporal_anchor(frame_log_rms, frame_mask)
+        # Single batched local anchor pool for both frame_log_rms and band log_rms
+        combined_rms = torch.cat((frame_log_rms, log_rms), dim=2)
+        combined_anchor = self._local_temporal_anchor(combined_rms, frame_mask)
+        frame_anchor = combined_anchor[:, :, :1]
+        band_anchor = combined_anchor[:, :, 1:]
         temporal_relative = (frame_log_rms - frame_anchor).clamp(-10.0, 10.0)
-        band_anchor = self._local_temporal_anchor(log_rms, frame_mask)
         band_temporal_relative = (log_rms - band_anchor).clamp(-10.0, 10.0)
 
         cue_features = torch.cat(
@@ -1041,18 +2315,8 @@ class MelBandSplit(nn.Module):
             else contextlib.nullcontext()
         )
         with no_autocast:
-            cue_hidden = F.silu(
-                torch.einsum(
-                    "btne,neh->btnh", cue_features.float(), self.cue_fc1_w.float()
-                )
-                + self.cue_fc1_b[None, None].float()
-            )
-            cue_proj = (
-                torch.einsum("btnh,nhd->btnd", cue_hidden, self.cue_fc2_w.float())
-                + self.cue_fc2_b[None, None].float()
-            )
+            cue_proj = self.cue_mlp(cue_features.float())
         cue_scale, cue_shift = cue_proj.chunk(2, dim=-1)
-        # Centered at 1.0, smoothly spans (0, 2) so FiLM can both attenuate and amplify
         cue_gate = (1.0 + torch.tanh(cue_scale)).to(dtype=output.dtype)
         metadata_tokens = self.metadata_proj(
             self.band_metadata.to(device=output.device, dtype=output.dtype)
@@ -1068,10 +2332,6 @@ class MelBandMaskGroup(nn.Module):
 
     @staticmethod
     def _select_bottleneck_dim(padded_width: int, hidden_dim: int) -> int:
-        if padded_width <= 12:
-            return 0
-        if padded_width <= 36:
-            return min(hidden_dim, 160)
         if padded_width <= 64:
             return min(hidden_dim, 128)
         return min(hidden_dim, 96)
@@ -1123,7 +2383,7 @@ class MelBandMaskGroup(nn.Module):
         )
 
         self.bottleneck_dim = self._select_bottleneck_dim(padded_width, config.dim)
-        hidden_dim = self.bottleneck_dim if self.bottleneck_dim > 0 else config.dim
+        hidden_dim = self.bottleneck_dim
         self.norm1 = nn.RMSNorm(config.dim)
         self.fc1_weight = nn.Parameter(
             torch.empty(self.num_group_bands, config.dim, hidden_dim * 2)
@@ -1131,27 +2391,30 @@ class MelBandMaskGroup(nn.Module):
         self.fc1_bias = nn.Parameter(
             torch.zeros(self.num_group_bands, hidden_dim * 2)
         )
-        self.use_output_glu = self.bottleneck_dim == 0
-        out_dim = feature_width * 2 if self.use_output_glu else feature_width
         self.output_weight = nn.Parameter(
-            torch.empty(self.num_group_bands, hidden_dim, out_dim)
+            torch.empty(self.num_group_bands, hidden_dim, feature_width)
         )
         self.output_bias = nn.Parameter(
-            torch.zeros(self.num_group_bands, out_dim)
+            torch.zeros(self.num_group_bands, feature_width)
         )
         nn.init.normal_(self.fc1_weight, std=1.0 / math.sqrt(config.dim))
         nn.init.normal_(self.output_weight, std=0.25 / math.sqrt(hidden_dim))
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        batch, frames, _, _ = x.shape
-        h = self.norm1(x)
-        h_proj = torch.einsum("btnd,ndh->btnh", h, self.fc1_weight)
+        batch, frames, _, dim = x.shape
+        # Keep [N_group, B*T, *] layout across both bmm projections
+        h_n = (
+            self.norm1(x)
+            .permute(2, 0, 1, 3)
+            .reshape(self.num_group_bands, batch * frames, dim)
+        )
+        h_proj = torch.bmm(h_n, self.fc1_weight.to(dtype=h_n.dtype))
         h_gate, h_val = (
-            h_proj + self.fc1_bias[None, None].to(dtype=h_proj.dtype)
+            h_proj + self.fc1_bias[:, None, :].to(dtype=h_proj.dtype)
         ).chunk(2, dim=-1)
-        h = F.silu(h_gate) * h_val
+        h_n = F.silu(h_gate) * h_val
 
-        device_type = h.device.type
+        device_type = h_n.device.type
         no_autocast = (
             torch.amp.autocast(device_type=device_type, enabled=False)
             if device_type == "cuda"
@@ -1159,38 +2422,34 @@ class MelBandMaskGroup(nn.Module):
         )
         with no_autocast:
             raw = (
-                torch.einsum("btnh,nhq->btnq", h.float(), self.output_weight.float())
-                + self.output_bias[None, None].float()
+                torch.bmm(h_n.float(), self.output_weight.float())
+                + self.output_bias[:, None, :].float()
             )
-            if self.use_output_glu:
-                raw = F.glu(raw, dim=-1)
 
+        # Output directly in [B, num_taps * matrix_channels * 2, N_group * W_pad, T]
+        # so MelMaskHead can index_add_ straight into [B, 24, F, T] for MaskRefiner2D
         raw = raw.reshape(
+            self.num_group_bands,
             batch,
             frames,
-            self.num_group_bands,
             self.padded_width,
             self.num_taps,
             self.matrix_channels,
             2,
         )
-        source = raw.permute(0, 4, 5, 1, 2, 3, 6).reshape(
+        source = raw.permute(1, 4, 5, 6, 0, 3, 2).reshape(
             batch,
-            self.num_taps,
-            self.matrix_channels,
-            frames,
+            self.num_taps * self.matrix_channels * 2,
             self.num_group_bands * self.padded_width,
-            2,
+            frames,
         )
-        # Zero weights on padded slots ensure exact overlap-add synthesis
-        source = source * self.flat_bin_weights[None, None, None, None, :, None]
+        source = source * self.flat_bin_weights[None, None, :, None]
         return source, self.flat_freq_indices
 
 
 class MaskRefiner2D(nn.Module):
     """Lightweight 2-layer 3x3 depthwise-separable residual conv over (F, T)
     to polish bin-level cross-band seams and temporal mask continuity.
-    Zero-initialized output so it starts as an exact identity residual.
     """
 
     def __init__(self, channels: int, hidden: int = 48):
@@ -1223,10 +2482,7 @@ class MaskRefiner2D(nn.Module):
 
 
 class MelMaskHead(nn.Module):
-    """Trapezoidal Mel-Band 3-Tap Deep-Filtering Complex Mask Head + 2D Refiner.
-    Predicts `[B, 3, C_out, C_in, F, T, 2]` (taps t-1, t, t+1) for the vocal stem;
-    the complementary stem is derived via exact mixture consistency (`other = mix - vocals`).
-    """
+    """Trapezoidal Mel-Band 3-Tap Deep-Filtering Complex Mask Head + 2D Refiner."""
 
     NUM_TAPS = 3
 
@@ -1253,7 +2509,6 @@ class MelMaskHead(nn.Module):
             hidden=48,
         )
 
-        # Initialize center tap (tap=1) around 0.5 * Identity so initial split is 50/50
         mask_bias = torch.zeros(
             1,
             self.NUM_TAPS,
@@ -1274,29 +2529,22 @@ class MelMaskHead(nn.Module):
         frame_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch, frames = x.shape[0], x.shape[1]
-        output = x.new_zeros(
+        tap_ch = self.matrix_channels * 2
+        mask_2d = x.new_zeros(
             batch,
-            self.NUM_TAPS,
-            self.matrix_channels,
-            frames,
+            self.NUM_TAPS * tap_ch,
             self.freq_bins,
-            2,
+            frames,
             dtype=torch.float32,
         )
         for group in self.groups:
             group_x = x.index_select(2, group.band_ids)
             source, flat_indices = group(group_x)
             if group.num_taps == self.NUM_TAPS:
-                output.index_add_(4, flat_indices, source.float())
+                mask_2d.index_add_(2, flat_indices, source)
             else:
-                output[:, 1:2].index_add_(4, flat_indices, source.float())
+                mask_2d[:, tap_ch : 2 * tap_ch].index_add_(2, flat_indices, source)
 
-        # [B, 3, 4, T, F, 2] -> [B, 24, F, T] for 2D bin/frame refinement
-        mask_2d = (
-            output.permute(0, 1, 2, 5, 4, 3)
-            .reshape(batch, self.NUM_TAPS * self.matrix_channels * 2, self.freq_bins, frames)
-            .contiguous()
-        )
         device_type = mask_2d.device.type
         no_autocast = (
             torch.amp.autocast(device_type=device_type, enabled=False)
@@ -1304,7 +2552,7 @@ class MelMaskHead(nn.Module):
             else contextlib.nullcontext()
         )
         with no_autocast:
-            mask_2d = self.refiner(mask_2d.float(), frame_mask=frame_mask)
+            mask_2d = self.refiner(mask_2d, frame_mask=frame_mask)
 
         refined = (
             mask_2d.reshape(
@@ -1323,7 +2571,7 @@ class MelMaskHead(nn.Module):
 
 
 class StemSeparator(nn.Module):
-    """Overlapping Mel-Band RoPE Transformer Separator 
+    """Overlapping Mel-Band RoPE Transformer Separator
     with single-stem 2x2 complex stereo masking and exact
     mixture consistency (`other = mix - vocals`).
     """
@@ -1337,6 +2585,10 @@ class StemSeparator(nn.Module):
         self.band_split = MelBandSplit(config, bands)
         self.encoder = RoFormerEncoder(config)
         self.mask_head = MelMaskHead(config, bands)
+
+    def compile_modules(self, mode: str = "default") -> None:
+        self.encoder.compile_layers(mode=mode)
+        self.mask_head.refiner.compile(mode=mode, dynamic=False)
 
     def forward_masks_real(
         self,
@@ -1373,12 +2625,17 @@ class StemSeparator(nn.Module):
         c_max = 3.0
         mask_abs_sq = vocal_mask.real.square() + vocal_mask.imag.square()
         vocal_mask = vocal_mask * (c_max * torch.rsqrt(c_max * c_max + mask_abs_sq))
+
+        # Apply 3-tap 2x2 complex filter directly without allocating 3x/12x intermediates
         mix_pad = F.pad(mixture_c64, (1, 1))
-        mix_taps = torch.stack(
-            (mix_pad[..., :-2], mix_pad[..., 1:-1], mix_pad[..., 2:]),
-            dim=1,
-        )  # [B, 3, C_in, F, T]
-        vocal_est = (vocal_mask * mix_taps[:, :, None]).sum(dim=(1, 3))  # [B, C_out, F, T]
+        m_prev = mix_pad[..., :-2]
+        m_curr = mix_pad[..., 1:-1]
+        m_next = mix_pad[..., 2:]
+        vocal_est = (
+            (vocal_mask[:, 0] * m_prev[:, None]).sum(dim=2)
+            + (vocal_mask[:, 1] * m_curr[:, None]).sum(dim=2)
+            + (vocal_mask[:, 2] * m_next[:, None]).sum(dim=2)
+        )
 
         if mask_deadzone > 0.0:
             mix_mag = mixture_c64.abs()
@@ -1411,47 +2668,45 @@ def _complex_stft_loss_terms(
     L/R & Mid/Side complex RMSE anchored to target scale.
     """
     w_rmse = 1.0 - w_l1 - w_comp
-    target_sq = target_spec.real.square() + target_spec.imag.square()
-    target_mag = (target_sq + 1e-16).sqrt()
-    item_dims = tuple(range(1, target_mag.ndim))
+    with torch.no_grad():
+        target_sq = target_spec.real.square() + target_spec.imag.square()
+        target_mag = (target_sq + 1e-16).sqrt()
+        item_dims = tuple(range(1, target_mag.ndim))
+        rms_scale = target_sq.mean(dim=item_dims).add(1e-10).sqrt().clamp_min(1e-3)
+        l1_scale = target_mag.mean(dim=item_dims).clamp_min(1e-3)
+        targ_comp = power_compress_complex(target_spec, compress_exp)
+        if target_spec.ndim >= 4:
+            stem_reduce = tuple(range(2, target_spec.ndim))
+            stem_comp_scale = (target_mag + 1e-5).pow(compress_exp).mean(dim=stem_reduce)
+            mix_comp_scale = stem_comp_scale.amax(dim=1, keepdim=True).clamp_min(1e-3)
+            stem_comp_denom = torch.maximum(stem_comp_scale, 0.25 * mix_comp_scale)
+        else:
+            comp_scale = (
+                (target_mag + 1e-5)
+                .pow(compress_exp)
+                .mean(dim=item_dims)
+                .clamp_min(1e-3)
+            )
+            stem_comp_denom = comp_scale
 
     diff_c = pred_spec - target_spec
     diff_sq = diff_c.real.square() + diff_c.imag.square()
-    rms_scale = target_sq.mean(dim=item_dims).add(1e-10).sqrt().detach().clamp_min(1e-3)
-    l1_scale = target_mag.mean(dim=item_dims).detach().clamp_min(1e-3)
     complex_rmse = (
         diff_sq.mean(dim=item_dims).add(1e-10).sqrt() / rms_scale
     ).mean()
     complex_l1 = ((diff_sq + 1e-12).sqrt().mean(dim=item_dims) / l1_scale).mean()
 
     pred_comp = power_compress_complex(pred_spec, compress_exp)
-    targ_comp = power_compress_complex(target_spec, compress_exp)
     comp_diff = pred_comp - targ_comp
     comp_sq = comp_diff.real.square() + comp_diff.imag.square()
 
     if target_spec.ndim >= 4:
-        stem_reduce = tuple(range(2, target_spec.ndim))
-        stem_comp_scale = (
-            (target_mag + 1e-5)
-            .pow(compress_exp)
-            .mean(dim=stem_reduce)
-            .detach()
-        )
-        mix_comp_scale = stem_comp_scale.amax(dim=1, keepdim=True).clamp_min(1e-3)
-        stem_comp_denom = torch.maximum(stem_comp_scale, 0.25 * mix_comp_scale)
         lr_comp_rmse = (
             comp_sq.mean(dim=stem_reduce).add(1e-10).sqrt() / stem_comp_denom
         ).mean()
     else:
-        comp_scale = (
-            (target_mag + 1e-5)
-            .pow(compress_exp)
-            .mean(dim=item_dims)
-            .detach()
-            .clamp_min(1e-3)
-        )
         lr_comp_rmse = (
-            comp_sq.mean(dim=item_dims).add(1e-10).sqrt() / comp_scale
+            comp_sq.mean(dim=item_dims).add(1e-10).sqrt() / stem_comp_denom
         ).mean()
 
     if target_spec.ndim == 5 and target_spec.shape[2] == 2:
@@ -1462,16 +2717,16 @@ def _complex_stft_loss_terms(
             ),
             dim=2,
         )
-        targ_ms = torch.stack(
-            (
-                0.5 * (target_spec[:, :, 0] + target_spec[:, :, 1]),
-                0.5 * (target_spec[:, :, 0] - target_spec[:, :, 1]),
-            ),
-            dim=2,
-        )
-        ms_diff = power_compress_complex(pred_ms, compress_exp) - power_compress_complex(
-            targ_ms, compress_exp
-        )
+        with torch.no_grad():
+            targ_ms = torch.stack(
+                (
+                    0.5 * (target_spec[:, :, 0] + target_spec[:, :, 1]),
+                    0.5 * (target_spec[:, :, 0] - target_spec[:, :, 1]),
+                ),
+                dim=2,
+            )
+            targ_ms_comp = power_compress_complex(targ_ms, compress_exp)
+        ms_diff = power_compress_complex(pred_ms, compress_exp) - targ_ms_comp
         ms_sq = ms_diff.real.square() + ms_diff.imag.square()
         ms_comp_rmse = (
             ms_sq.mean(dim=(2, 3, 4)).add(1e-10).sqrt() / stem_comp_denom
@@ -1485,8 +2740,7 @@ def _complex_stft_loss_terms(
 
 class MultiResolutionSTFTLoss(nn.Module):
     """Post-iSTFT multi-resolution complex STFT loss using matched `n_fft == win_length`
-    and 75% overlap across 5 dyadic scales (4096 down to 256) for fast, sharp
-    transient + harmonic phase supervision without zero-padding bloat.
+    and 75% overlap across 5 dyadic scales (4096 down to 256).
     """
 
     def __init__(
@@ -1503,9 +2757,12 @@ class MultiResolutionSTFTLoss(nn.Module):
         super().__init__()
         self.resolutions = tuple(resolutions)
         self.compress_exp = compress_exp
+        self._inv_win_norms: list[float] = []
         for index, (_n_fft, _hop, win_length) in enumerate(self.resolutions):
             window = torch.hann_window(win_length)
             self.register_buffer(f"window_{index}", window, persistent=False)
+            win_norm = float((0.5 * window.square().sum()).sqrt().clamp_min(1e-8).item())
+            self._inv_win_norms.append(1.0 / win_norm)
 
     def forward(
         self,
@@ -1515,15 +2772,15 @@ class MultiResolutionSTFTLoss(nn.Module):
         lead_shape = prediction.shape[:-1] if prediction.ndim >= 2 else (1,)
         pred_flat = prediction.reshape(-1, prediction.shape[-1]).float()
         target_flat = target.reshape(-1, target.shape[-1]).float()
-        both_flat = torch.cat((pred_flat, target_flat), dim=0)
         total = pred_flat.new_tensor(0.0)
 
+        # Compute target STFT under no_grad so backward only differentiates pred_flat (2x less FFT bwd)
         for index, (n_fft, hop_length, win_length) in enumerate(self.resolutions):
             window = getattr(self, f"window_{index}")
-            win_norm = (0.5 * window.square().sum()).sqrt().clamp_min(1e-8)
-            both_spec = (
+            inv_win_norm = self._inv_win_norms[index]
+            pred_spec = (
                 torch.stft(
-                    both_flat,
+                    pred_flat,
                     n_fft=n_fft,
                     hop_length=hop_length,
                     win_length=win_length,
@@ -1531,9 +2788,21 @@ class MultiResolutionSTFTLoss(nn.Module):
                     center=True,
                     return_complex=True,
                 )
-                / win_norm
+                * inv_win_norm
             )
-            pred_spec, target_spec = both_spec.chunk(2, dim=0)
+            with torch.no_grad():
+                target_spec = (
+                    torch.stft(
+                        target_flat,
+                        n_fft=n_fft,
+                        hop_length=hop_length,
+                        win_length=win_length,
+                        window=window,
+                        center=True,
+                        return_complex=True,
+                    )
+                    * inv_win_norm
+                )
             spec_f, spec_t = pred_spec.shape[-2], pred_spec.shape[-1]
             pred_spec_b = pred_spec.reshape(*lead_shape, spec_f, spec_t)
             target_spec_b = target_spec.reshape(*lead_shape, spec_f, spec_t)
@@ -1559,20 +2828,21 @@ def loudness_anchored_wave_loss(
     l1_err = diff.abs().mean(dim=-1)
     rmse_err = diff.square().mean(dim=-1).add(1e-10).sqrt()
 
-    targ_rms = targ_f.square().mean(dim=-1).add(1e-10).sqrt()
-    if external_anchor is not None:
-        shape = (external_anchor.shape[0],) + (1,) * (targ_rms.ndim - 1)
-        mix_anchor = external_anchor.reshape(shape)
-    elif targ_rms.ndim > 1:
-        reduce_dims = tuple(range(1, targ_rms.ndim))
-        mix_anchor = targ_rms.amax(dim=reduce_dims, keepdim=True)
-    else:
-        mix_anchor = targ_rms
-    soft_anchor = (
-        0.5 * mix_anchor
-        + 0.5 * torch.maximum(mix_anchor, mix_anchor.new_tensor(0.04))
-    ).clamp_min(1e-3)
-    stem_denom = torch.maximum(targ_rms, 0.25 * soft_anchor)
+    with torch.no_grad():
+        targ_rms = targ_f.square().mean(dim=-1).add(1e-10).sqrt()
+        if external_anchor is not None:
+            shape = (external_anchor.shape[0],) + (1,) * (targ_rms.ndim - 1)
+            mix_anchor = external_anchor.reshape(shape)
+        elif targ_rms.ndim > 1:
+            reduce_dims = tuple(range(1, targ_rms.ndim))
+            mix_anchor = targ_rms.amax(dim=reduce_dims, keepdim=True)
+        else:
+            mix_anchor = targ_rms
+        soft_anchor = (
+            0.5 * mix_anchor
+            + 0.5 * torch.maximum(mix_anchor, mix_anchor.new_tensor(0.04))
+        ).clamp_min(1e-3)
+        stem_denom = torch.maximum(targ_rms, 0.25 * soft_anchor)
 
     return (w_rmse * (rmse_err / soft_anchor) + w_l1 * (l1_err / stem_denom)).mean()
 
@@ -1585,36 +2855,33 @@ def tamed_sdr_loss(
     chunk_samples: int = 88_200,
 ) -> torch.Tensor:
     """Scale-dependent SDR loss on both L/R and Mid/Side stereo signals,
-    combining full-crop SDR with 2-second chunked SDR so quieter vocal phrases
-    receive strong gradient signal alongside loud chorus sections.
+    combining full-crop SDR with 2-second chunked SDR.
     """
     pred_f = prediction.float()
     targ_f = target.float()
 
     def _sdr_term(p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         error_power = (p - t).square().mean(dim=(-2, -1))
-        target_power = t.square().mean(dim=(-2, -1))
-        ref_power = (
-            target_power.amax(dim=-1, keepdim=True)
-            if target_power.ndim > 1
-            else target_power
-        )
-        # Keep every audible chunk active (including quiet/silent vocal chunks)
-        # using a mixture-anchored SNR floor so bleed receives direct L2 SDR pressure
-        audible = ref_power.expand_as(target_power) > 1e-6
-        if not audible.any():
-            return p.new_tensor(0.0)
-        signal_anchor = target_power + 0.01 * ref_power + 1e-9
+        with torch.no_grad():
+            target_power = t.square().mean(dim=(-2, -1))
+            ref_power = (
+                target_power.amax(dim=-1, keepdim=True)
+                if target_power.ndim > 1
+                else target_power
+            )
+            audible = ref_power.expand_as(target_power) > 1e-6
+            signal_anchor = target_power + 0.01 * ref_power + 1e-9
+            valid_f = audible.to(p.dtype)
         floored_error = error_power + rel_error_floor * signal_anchor + 1e-9
         ratio_db = 10.0 * torch.log10(signal_anchor / floored_error)
         ratio_db = saturation_db * torch.tanh(ratio_db / saturation_db)
-        valid_f = audible.to(p.dtype)
         if ratio_db.ndim > 1:
             per_item = -(ratio_db * valid_f).sum(dim=-1) / valid_f.sum(
                 dim=-1
             ).clamp_min(1.0)
             return per_item.mean()
-        return -ratio_db[audible].mean()
+        denom = valid_f.sum().clamp_min(1.0)
+        return -(ratio_db * valid_f).sum() / denom
 
     def _stereo_sdr(p: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         lr_sdr = _sdr_term(p, t)
@@ -1630,7 +2897,6 @@ def tamed_sdr_loss(
     num_chunks = total_samples // chunk_samples if chunk_samples > 0 else 0
     if num_chunks >= 2:
         usable = num_chunks * chunk_samples
-        # Reshape [B, S, C, num_chunks * chunk_samples] -> [B * num_chunks, S, C, chunk_samples]
         p_chunks = (
             pred_f[..., :usable]
             .reshape(*pred_f.shape[:-1], num_chunks, chunk_samples)
@@ -1701,10 +2967,40 @@ def silence_residue_loss(
     return (excess * weight).sum() / total_weight
 
 
+def _silence_residue_loss_framed(
+    predicted: torch.Tensor,
+    reference: torch.Tensor,
+    frame_weight: torch.Tensor,
+    margin: float,
+    frame: int = SILENCE_FRAME,
+) -> torch.Tensor:
+    """Exact equivalent of silence_residue_loss with repeat_interleave(frame_weight, frame),
+    without allocating the full-sample weight tensor.
+    """
+    n_samples = predicted.shape[-1]
+    excess = (predicted - margin * reference).clamp_min(0.0)
+    pad = (-n_samples) % frame
+    if pad:
+        excess_padded = F.pad(excess, (0, pad))
+    else:
+        excess_padded = excess
+    n_frames = excess_padded.shape[-1] // frame
+    fw = frame_weight[..., :n_frames]
+    excess_framed = excess_padded.reshape(*excess.shape[:-1], n_frames, frame)
+    weighted_sum = (excess_framed.sum(dim=-1) * fw).sum(dim=-1)
+    if pad:
+        # Last frame has (frame - pad) valid samples; others have `frame`
+        total_weight = (
+            fw[..., :-1].sum(dim=-1) * frame + fw[..., -1] * (frame - pad)
+        ).clamp_min(1e-6)
+    else:
+        total_weight = (fw.sum(dim=-1) * frame).clamp_min(1e-6)
+    return (weighted_sum / total_weight).mean()
+
+
 class SeparationLoss(nn.Module):
     """100% post-iSTFT waveform + multi-resolution complex STFT + chunked/full
-    SDR + Mid/Side + vocal silence residue loss. Eliminates pre-iSTFT STFT
-    supervision so complex masks optimize directly through overlap-add iSTFT.
+    SDR + Mid/Side + vocal silence residue loss.
     """
 
     def __init__(self, model_config: ModelConfig, loss_config: LossConfig):
@@ -1745,16 +3041,16 @@ class SeparationLoss(nn.Module):
             pred_audio, target_audio, chunk_samples=self.sdr_chunk_samples
         )
 
-        stereo_anchor = (
-            target_audio.square()
-            .mean(dim=-1)
-            .add(1e-10)
-            .sqrt()
-            .amax(dim=(1, 2))
-            .detach()
-        )
+        with torch.no_grad():
+            stereo_anchor = (
+                target_audio.square()
+                .mean(dim=-1)
+                .add(1e-10)
+                .sqrt()
+                .amax(dim=(1, 2))
+            )
+            true_mid, true_side = mid_side(target_audio)
         pred_mid, pred_side = mid_side(pred_audio)
-        true_mid, true_side = mid_side(target_audio)
         midside_loss = 0.5 * (
             loudness_anchored_wave_loss(
                 pred_mid, true_mid, external_anchor=stereo_anchor
@@ -1765,40 +3061,39 @@ class SeparationLoss(nn.Module):
         )
 
         cfg = self.loss_config
-        mixture_stem = (
-            mixture_audio if mixture_audio is not None else target_audio.sum(dim=1)
-        )
-        raw_silence_weight = vocal_silence_weight(
-            _stem_frame_power(target_audio[:, 0]),
-            _stem_frame_power(mixture_stem),
-            cfg.silence_floor_db,
-            cfg.silence_active_db,
-        )
-        if raw_silence_weight.shape[-1] >= 3:
-            silence_frame_weight = -F.max_pool1d(
-                -raw_silence_weight.unsqueeze(1),
-                kernel_size=3,
-                stride=1,
-                padding=1,
-            ).squeeze(1)
-        else:
-            silence_frame_weight = raw_silence_weight
+        with torch.no_grad():
+            mixture_stem = (
+                mixture_audio if mixture_audio is not None else target_audio.sum(dim=1)
+            )
+            raw_silence_weight = vocal_silence_weight(
+                _stem_frame_power(target_audio[:, 0]),
+                _stem_frame_power(mixture_stem),
+                cfg.silence_floor_db,
+                cfg.silence_active_db,
+            )
+            if raw_silence_weight.shape[-1] >= 3:
+                silence_frame_weight = -F.max_pool1d(
+                    -raw_silence_weight.unsqueeze(1),
+                    kernel_size=3,
+                    stride=1,
+                    padding=1,
+                ).squeeze(1)
+            else:
+                silence_frame_weight = raw_silence_weight
+            wave_silence_scale = (
+                mixture_stem.abs()
+                .mean(dim=(-2, -1), keepdim=True)
+                .squeeze(-1)
+                .clamp_min(1e-3)
+            )
+            target_vocal_env = target_audio[:, 0].abs().mean(dim=1) / wave_silence_scale
 
-        sample_weight = torch.repeat_interleave(
-            silence_frame_weight, SILENCE_FRAME, dim=-1
-        )[..., : pred_audio.shape[-1]]
-        wave_silence_scale = (
-            mixture_stem.abs()
-            .mean(dim=(-2, -1), keepdim=True)
-            .squeeze(-1)
-            .clamp_min(1e-3)
-            .detach()
-        )
-        silence_wave = silence_residue_loss(
+        silence_wave = _silence_residue_loss_framed(
             pred_audio[:, 0].abs().mean(dim=1) / wave_silence_scale,
-            target_audio[:, 0].abs().mean(dim=1) / wave_silence_scale,
-            sample_weight,
+            target_vocal_env,
+            silence_frame_weight,
             cfg.silence_margin,
+            frame=SILENCE_FRAME,
         )
 
         total = (
@@ -2638,11 +3933,18 @@ class EMA:
         self.model = model
         self.decay = decay
         self.updates = 0
-        self.shadow = {
-            name: parameter.detach().float().clone()
-            for name, parameter in model.named_parameters()
-            if parameter.requires_grad
-        }
+        self.shadow: dict[str, torch.Tensor] = {}
+        shadow_list: list[torch.Tensor] = []
+        param_list: list[torch.Tensor] = []
+        for name, parameter in model.named_parameters():
+            if parameter.requires_grad:
+                s = parameter.detach().float().clone()
+                self.shadow[name] = s
+                shadow_list.append(s)
+                param_list.append(parameter)
+        self._shadow_tensors = tuple(shadow_list)
+        self._param_tensors = tuple(param_list)
+        self._all_fp32 = all(p.dtype == torch.float32 for p in self._param_tensors)
         self.backup: dict[str, torch.Tensor] = {}
 
     @torch.no_grad()
@@ -2650,14 +3952,15 @@ class EMA:
         self.updates += 1
         warm_decay = (1.0 + self.updates) / (10.0 + self.updates)
         decay = min(self.decay, warm_decay)
-        trainable = [
-            (self.shadow[name], parameter.detach().float())
-            for name, parameter in self.model.named_parameters()
-            if parameter.requires_grad
-        ]
-        if trainable:
-            shadow_tensors, parameter_tensors = zip(*trainable)
-            torch._foreach_lerp_(shadow_tensors, parameter_tensors, 1.0 - decay)
+        if not self._shadow_tensors:
+            return
+        if self._all_fp32:
+            torch._foreach_lerp_(
+                self._shadow_tensors, self._param_tensors, 1.0 - decay
+            )
+        else:
+            param_fp32 = tuple(p.detach().float() for p in self._param_tensors)
+            torch._foreach_lerp_(self._shadow_tensors, param_fp32, 1.0 - decay)
 
     @torch.no_grad()
     def apply_shadow(self) -> None:
@@ -2998,6 +4301,9 @@ def _separate_single_pass(
     precision: str = "bf16",
     show_progress: bool = False,
     mask_deadzone: float = 0.0,
+    infer_batch_size: int = 1,
+    stft_window: torch.Tensor | None = None,
+    force_eager_on_masked: bool = False,
 ) -> list[torch.Tensor]:
     orig_length = mixture.shape[-1]
     active_mask = mixture.abs().amax(dim=0) > 1e-5
@@ -3021,75 +4327,122 @@ def _separate_single_pass(
         dtype=torch.float32,
     )
     weight_sum = torch.zeros(total_length, device=device, dtype=torch.float32)
-    stft_window = torch.hann_window(model.config.win_length, device=device)
+    if stft_window is None:
+        stft_window = torch.hann_window(model.config.win_length, device=device)
 
-    indices: Iterable[int] = range(len(starts))
-    if show_progress:
-        indices = tqdm(indices, total=len(starts), desc="Separating", leave=False)
+    infer_batch_size = max(1, int(infer_batch_size))
+    full_indices: list[int] = []
+    padded_indices: list[int] = []
+    for idx, start in enumerate(starts):
+        if min(chunk_size, total_length - start) == chunk_size:
+            full_indices.append(idx)
+        else:
+            padded_indices.append(idx)
 
-    for chunk_idx in indices:
-        start = starts[chunk_idx]
-        usable = min(chunk_size, total_length - start)
-        chunk = active_mix[:, start : start + usable]
-        if usable < chunk_size:
-            pad = chunk_size - usable
-            if usable > 1:
-                reflect = min(pad, usable - 1)
-                chunk = F.pad(chunk.unsqueeze(0), (0, reflect), mode="reflect").squeeze(
-                    0
-                )
-                if reflect < pad:
-                    chunk = F.pad(chunk, (0, pad - reflect))
-            else:
-                chunk = F.pad(chunk, (0, pad))
+    # Group full-length chunks into batches; run padded tail chunk(s) individually
+    batches: list[list[int]] = [
+        full_indices[i : i + infer_batch_size]
+        for i in range(0, len(full_indices), infer_batch_size)
+    ]
+    for idx in padded_indices:
+        batches.append([idx])
 
+    progress_bar = (
+        tqdm(total=len(starts), desc="Separating", leave=False)
+        if show_progress
+        else None
+    )
+
+    for batch_chunk_ids in batches:
+        chunks: list[torch.Tensor] = []
+        usables: list[int] = []
+        for chunk_idx in batch_chunk_ids:
+            start = starts[chunk_idx]
+            usable = min(chunk_size, total_length - start)
+            usables.append(usable)
+            chunk = active_mix[:, start : start + usable]
+            if usable < chunk_size:
+                pad = chunk_size - usable
+                if usable > 1:
+                    reflect = min(pad, usable - 1)
+                    chunk = F.pad(
+                        chunk.unsqueeze(0), (0, reflect), mode="reflect"
+                    ).squeeze(0)
+                    if reflect < pad:
+                        chunk = F.pad(chunk, (0, pad - reflect))
+                else:
+                    chunk = F.pad(chunk, (0, pad))
+            chunks.append(chunk)
+
+        batch_audio = torch.stack(chunks, dim=0)
         spec = make_stft(
-            chunk.unsqueeze(0),
+            batch_audio,
             n_fft=model.config.n_fft,
             hop_length=model.config.hop_length,
             win_length=model.config.win_length,
             window=stft_window,
         )
         frame_mask = None
-        if usable < chunk_size:
-            valid_frames = (usable - 1) // model.config.hop_length + 1
+        if len(batch_chunk_ids) == 1 and usables[0] < chunk_size:
+            valid_frames = (usables[0] - 1) // model.config.hop_length + 1
             frame_mask = (
                 torch.arange(spec.shape[-1], device=device) < valid_frames
             ).unsqueeze(0)
-        with autocast_context(device, precision):
+
+        use_eager = (
+            force_eager_on_masked
+            and frame_mask is not None
+            and hasattr(torch.compiler, "set_stance")
+        )
+        stance_ctx = (
+            torch.compiler.set_stance("force_eager")
+            if use_eager
+            else contextlib.nullcontext()
+        )
+        with stance_ctx, autocast_context(device, precision):
             estimated_specs = model.estimate_specs(
                 spec, mask_deadzone=mask_deadzone, frame_mask=frame_mask
             )
 
-        estimated = make_istft(
+        estimated_batch = make_istft(
             estimated_specs,
             length=chunk_size,
             n_fft=model.config.n_fft,
             hop_length=model.config.hop_length,
             win_length=model.config.win_length,
             window=stft_window,
-        ).squeeze(0)
+        )
 
-        is_first = chunk_idx == 0
-        is_last = chunk_idx == len(starts) - 1
-        fade_in_len = (
-            (starts[chunk_idx - 1] + chunk_size) - start if not is_first else overlap
-        )
-        fade_out_len = (
-            (start + usable) - starts[chunk_idx + 1] if not is_last else overlap
-        )
-        window = crossfade_window(
-            usable,
-            overlap,
-            fade_in=not is_first,
-            fade_out=not is_last,
-            device=device,
-            dtype=estimated.dtype,
-            fade_in_length=fade_in_len,
-            fade_out_length=fade_out_len,
-        )
-        active_output[..., start : start + usable] += estimated[..., :usable] * window
-        weight_sum[start : start + usable] += window
+        for local_i, chunk_idx in enumerate(batch_chunk_ids):
+            start = starts[chunk_idx]
+            usable = usables[local_i]
+            estimated = estimated_batch[local_i]
+            is_first = chunk_idx == 0
+            is_last = chunk_idx == len(starts) - 1
+            fade_in_len = (
+                (starts[chunk_idx - 1] + chunk_size) - start if not is_first else overlap
+            )
+            fade_out_len = (
+                (start + usable) - starts[chunk_idx + 1] if not is_last else overlap
+            )
+            window = crossfade_window(
+                usable,
+                overlap,
+                fade_in=not is_first,
+                fade_out=not is_last,
+                device=device,
+                dtype=estimated.dtype,
+                fade_in_length=fade_in_len,
+                fade_out_length=fade_out_len,
+            )
+            active_output[..., start : start + usable] += estimated[..., :usable] * window
+            weight_sum[start : start + usable] += window
+
+        if progress_bar is not None:
+            progress_bar.update(len(batch_chunk_ids))
+
+    if progress_bar is not None:
+        progress_bar.close()
 
     active_output = active_output / weight_sum.clamp_min(1e-8)
     if mask_deadzone <= 0.0:
@@ -3126,6 +4479,8 @@ def separate_tensor(
     show_progress: bool = False,
     mask_deadzone: float = 0.0,
     use_tta: bool = False,
+    infer_batch_size: int = 1,
+    force_eager_on_masked: bool = False,
 ) -> list[torch.Tensor]:
     if mixture.ndim != 2:
         raise ValueError("Mixture must be [channels, samples].")
@@ -3137,48 +4492,31 @@ def separate_tensor(
         )
 
     mixture = mixture.to(device=device, dtype=torch.float32)
-    out = _separate_single_pass(
-        model,
-        mixture,
+    stft_window = torch.hann_window(model.config.win_length, device=device)
+    common_kwargs = dict(
         chunk_size=chunk_size,
         overlap=overlap,
         device=device,
         precision=precision,
-        show_progress=show_progress,
         mask_deadzone=mask_deadzone,
+        infer_batch_size=infer_batch_size,
+        stft_window=stft_window,
+        force_eager_on_masked=force_eager_on_masked,
+    )
+    out = _separate_single_pass(
+        model, mixture, show_progress=show_progress, **common_kwargs
     )
     if not use_tta:
         return out
 
     out_swap = _separate_single_pass(
-        model,
-        mixture.flip(dims=(0,)),
-        chunk_size=chunk_size,
-        overlap=overlap,
-        device=device,
-        precision=precision,
-        show_progress=False,
-        mask_deadzone=mask_deadzone,
+        model, mixture.flip(dims=(0,)), show_progress=False, **common_kwargs
     )
     out_inv = _separate_single_pass(
-        model,
-        -mixture,
-        chunk_size=chunk_size,
-        overlap=overlap,
-        device=device,
-        precision=precision,
-        show_progress=False,
-        mask_deadzone=mask_deadzone,
+        model, -mixture, show_progress=False, **common_kwargs
     )
     out_both = _separate_single_pass(
-        model,
-        -mixture.flip(dims=(0,)),
-        chunk_size=chunk_size,
-        overlap=overlap,
-        device=device,
-        precision=precision,
-        show_progress=False,
-        mask_deadzone=mask_deadzone,
+        model, -mixture.flip(dims=(0,)), show_progress=False, **common_kwargs
     )
     return [
         0.25 * (a + b.flip(dims=(0,)) - c - d.flip(dims=(0,)))
@@ -3275,6 +4613,8 @@ def validate(
     precision: str,
     mask_deadzone: float = 0.0,
     use_tta: bool = False,
+    infer_batch_size: int = 1,
+    force_eager_on_masked: bool = False,
 ) -> tuple[list[float], float | None, float | None, float | None, float | None]:
     model.eval()
     track_dirs = (
@@ -3342,6 +4682,8 @@ def validate(
                 show_progress=False,
                 mask_deadzone=mask_deadzone,
                 use_tta=use_tta,
+                infer_batch_size=infer_batch_size,
+                force_eager_on_masked=force_eager_on_masked,
             )
             scores = [
                 calculate_track_sdr(
@@ -3520,10 +4862,10 @@ def train(
         )
 
     if args.compile:
-        model.encoder.compile_layers(mode="default")
+        model.compile_modules(mode="default")
         print(
             f"Compiled {len(model.encoder.time_layers) + len(model.encoder.freq_layers)} "
-            "Gated-RoPE axial blocks and GEGLUFusion."
+            "Gated-RoPE axial blocks, GEGLUFusion, and MaskRefiner2D."
         )
 
     stft_window = loss_module.window
@@ -3564,7 +4906,6 @@ def train(
         model.train()
         accumulated_loss_tensor = torch.zeros((), device=device)
         latest_metrics: dict[str, torch.Tensor] = {}
-        completed_accumulation = True
 
         for _micro_step in range(args.grad_accumulation):
             try:
@@ -3592,27 +4933,51 @@ def train(
                 mixture_audio,
             )
             scaled_loss = loss / args.grad_accumulation
-
-            if not torch.isfinite(loss):
-                print(f"Non-finite loss at step {step}; discarding gradients.")
-                optimizer.zero_grad(set_to_none=True)
-                accumulated_loss_tensor.zero_()
-                completed_accumulation = False
-                break
-
             scaler.scale(scaled_loss).backward()
             accumulated_loss_tensor.add_(loss.detach())
             del estimates, loss, scaled_loss
-
-        if not completed_accumulation:
-            continue
 
         scaler.unscale_(optimizer)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(), args.grad_clip, error_if_nonfinite=False
         )
-        if not torch.isfinite(grad_norm):
-            print(f"Non-finite gradient norm at step {step}; skipping optimizer step.")
+
+        # Single batched GPU->CPU sync per optimizer step for finiteness + logging
+        accumulated_loss_tensor.div_(args.grad_accumulation)
+        if latest_metrics:
+            stats_cpu = (
+                torch.stack(
+                    (
+                        accumulated_loss_tensor.float(),
+                        grad_norm.float(),
+                        latest_metrics["wave"].float(),
+                        latest_metrics["mrstft"].float(),
+                        latest_metrics["sdr"].float(),
+                        latest_metrics["vocal_level_db"].float(),
+                        latest_metrics["vocal_mask_mag"].float(),
+                        latest_metrics["silence_wave"].float(),
+                    )
+                )
+                .cpu()
+                .tolist()
+            )
+            accumulated_loss = stats_cpu[0]
+            grad_norm_val = stats_cpu[1]
+        else:
+            stats_cpu = (
+                torch.stack(
+                    (accumulated_loss_tensor.float(), grad_norm.float())
+                )
+                .cpu()
+                .tolist()
+            )
+            accumulated_loss, grad_norm_val = stats_cpu[0], stats_cpu[1]
+
+        if not (math.isfinite(accumulated_loss) and math.isfinite(grad_norm_val)):
+            print(
+                f"Non-finite loss/grad at step {step} "
+                f"(loss={accumulated_loss}, grad={grad_norm_val}); skipping step."
+            )
             optimizer.zero_grad(set_to_none=True)
             scaler.update()
             continue
@@ -3623,9 +4988,6 @@ def train(
         ema.update()
 
         step += 1
-        accumulated_loss = float(
-            accumulated_loss_tensor.div_(args.grad_accumulation)
-        )
         avg_loss = (
             accumulated_loss
             if step == 1
@@ -3636,33 +4998,12 @@ def train(
         )
         progress.set_description(
             f"Step {step} | loss {accumulated_loss:.4f} | avg {avg_loss:.4f} "
-            f"| lr {current_lr:.2e} | grad {float(grad_norm):.2f} "
+            f"| lr {current_lr:.2e} | grad {grad_norm_val:.2f} "
             f"| best {best_sdr:.4f}",
             refresh=False,
         )
         if latest_metrics:
-            (
-                wave,
-                mrstft,
-                sdr_val,
-                vocal_db,
-                mask_mag,
-                residue_wave,
-            ) = (
-                torch.stack(
-                    (
-                        latest_metrics["wave"],
-                        latest_metrics["mrstft"],
-                        latest_metrics["sdr"],
-                        latest_metrics["vocal_level_db"],
-                        latest_metrics["vocal_mask_mag"],
-                        latest_metrics["silence_wave"],
-                    )
-                )
-                .float()
-                .cpu()
-                .tolist()
-            )
+            wave, mrstft, sdr_val, vocal_db, mask_mag, residue_wave = stats_cpu[2:]
             progress.set_postfix(
                 wave=f"{wave:.3f}",
                 mr=f"{mrstft:.3f}",
@@ -3689,28 +5030,24 @@ def train(
             prune_old_checkpoints("ckpts", keep=3, config=model.config)
 
             with ema.average_parameters():
-                compiler_context = (
-                    torch.compiler.set_stance("force_eager")
-                    if args.compile and hasattr(torch.compiler, "set_stance")
-                    else contextlib.nullcontext()
+                (
+                    stem_scores,
+                    combined_sdr,
+                    vocal_residue_db,
+                    target_residue_db,
+                    other_spill_db,
+                ) = validate(
+                    model,
+                    args.test_dir,
+                    device,
+                    chunk_size=args.segment_samples,
+                    overlap=args.inference_overlap,
+                    precision=args.precision,
+                    mask_deadzone=0.0,
+                    use_tta=args.tta,
+                    infer_batch_size=args.infer_batch_size,
+                    force_eager_on_masked=args.compile,
                 )
-                with compiler_context:
-                    (
-                        stem_scores,
-                        combined_sdr,
-                        vocal_residue_db,
-                        target_residue_db,
-                        other_spill_db,
-                    ) = validate(
-                        model,
-                        args.test_dir,
-                        device,
-                        chunk_size=args.segment_samples,
-                        overlap=args.inference_overlap,
-                        precision=args.precision,
-                        mask_deadzone=0.0,
-                        use_tta=args.tta,
-                    )
 
             previous_best = best_sdr
             improved = combined_sdr is not None and combined_sdr > previous_best
@@ -3931,11 +5268,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Attention heads (default: model_dim // 32 for 32-d FlashAttention heads).",
     )
-    parser.add_argument("--ffn_mult", type=float, default=3.5)
+    parser.add_argument("--ffn_mult", type=float, default=3.0)
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--drop_path", type=float, default=0.02)
     parser.add_argument("--ckpt", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--compile", action="store_true")
+    parser.add_argument(
+        "--triton",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use fused Triton CUDA kernels when Triton is installed.",
+    )
+    parser.add_argument(
+        "--infer_batch_size",
+        type=int,
+        default=1,
+        help="Number of full chunks to batch together during inference/validation.",
+    )
     parser.add_argument(
         "--tta",
         action="store_true",
@@ -3994,6 +5343,7 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
         "checkpoint_steps",
         "num_heads",
         "num_bands",
+        "infer_batch_size",
     )
     for field in positive_integer_fields:
         if getattr(args, field) <= 0:
@@ -4037,6 +5387,7 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    global _USE_TRITON_KERNELS
     args = build_parser().parse_args()
     validate_runtime_args(args)
     os.makedirs("ckpts", exist_ok=True)
@@ -4048,6 +5399,11 @@ def main() -> None:
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+    _USE_TRITON_KERNELS = bool(args.triton and _HAS_TRITON and device.type == "cuda")
+    if _USE_TRITON_KERNELS:
+        print("Fused Triton CUDA kernels enabled (QK-RMSNorm+RoPE, Gated Attn, Conv-SwiGLU).")
+    elif args.triton and device.type == "cuda" and not _HAS_TRITON:
+        print("Triton not installed; using optimized PyTorch kernels.")
 
     args.segment_samples = int(round(args.segment_seconds * args.sample_rate))
     args.inference_overlap = int(
@@ -4179,7 +5535,7 @@ def main() -> None:
     load_inference_weights(model, checkpoint_path)
     model.to(device).eval()
     if args.compile:
-        model.encoder.compile_layers(mode="default")
+        model.compile_modules(mode="default")
     mixture = read_input_audio(args.input_file, config.sample_rate)
     predictions = separate_tensor(
         model,
@@ -4191,6 +5547,8 @@ def main() -> None:
         show_progress=True,
         mask_deadzone=args.mask_deadzone,
         use_tta=args.tta,
+        infer_batch_size=args.infer_batch_size,
+        force_eager_on_masked=args.compile,
     )
     input_prefix = Path(args.input_file).stem
     for stem, prediction in zip(STEMS, predictions):
