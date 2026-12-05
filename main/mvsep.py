@@ -40,7 +40,7 @@ class ModelConfig:
     num_stems: int = len(STEMS)
     num_bands: int = 124
     dim: int = 256
-    depth: int = 16
+    depth: int = 14
     num_heads: int = 8
     ffn_mult: float = 3.5
     dropout: float = 0.0
@@ -3924,7 +3924,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inference/validation overlap in seconds (default: 0.50 * --segment_seconds).",
     )
     parser.add_argument("--model_dim", type=int, default=256)
-    parser.add_argument("--depth", type=int, default=16)
+    parser.add_argument("--depth", type=int, default=14)
     parser.add_argument(
         "--num_heads",
         type=int,
