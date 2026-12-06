@@ -314,6 +314,14 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
             print("CUDA device lacks BF16 support; falling back to FP16.")
             args.precision = "fp16"
 
+    use_triton = bool(
+        getattr(args, "triton", True)
+        and getattr(mvsep, "_HAS_TRITON", False)
+        and device.type == "cuda"
+    )
+    if hasattr(mvsep, "_USE_TRITON_KERNELS"):
+        mvsep._USE_TRITON_KERNELS = use_triton
+
     model = mvsep.StemSeparator(config)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     split_count = sum(
@@ -334,7 +342,10 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
     mvsep.load_inference_weights(model, str(checkpoint))
     model.to(device).eval()
     if getattr(args, "compile", False):
-        model.encoder.compile_layers(mode="default")
+        if hasattr(model, "compile_modules"):
+            model.compile_modules(mode="default")
+        else:
+            model.encoder.compile_layers(mode="default")
     return mvsep, model, device, checkpoint, model_script
 
 
@@ -405,6 +416,9 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
     if overlap < 0 or overlap >= chunk_size:
         raise ValueError("--overlap-seconds must be non-negative and shorter than the segment.")
     mask_deadzone = float(getattr(args, "mask_deadzone", 0.0))
+    infer_batch_size = int(getattr(args, "infer_batch_size", 1))
+    use_compile = bool(getattr(args, "compile", False))
+    use_triton = bool(getattr(mvsep, "_USE_TRITON_KERNELS", False))
 
     print(f"Dataset: {len(mixtures)} mixtures from {args.dataset_dir.resolve()}")
     print(f"Model script: {model_script}")
@@ -412,8 +426,9 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
     print(
         f"Inference: device={device}, precision={args.precision}, "
         f"segment={args.segment_seconds:g}s, overlap={overlap_seconds:g}s, "
-        f"mask_deadzone={mask_deadzone:g}, tta={getattr(args, 'tta', False)}, "
-        f"compile={getattr(args, 'compile', False)}"
+        f"batch_size={infer_batch_size}, mask_deadzone={mask_deadzone:g}, "
+        f"tta={getattr(args, 'tta', False)}, compile={use_compile}, "
+        f"triton={use_triton}"
     )
     print(f"Output stems: {', '.join(args.stems)}")
 
@@ -440,6 +455,8 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
                     show_progress=False,
                     mask_deadzone=mask_deadzone,
                     use_tta=getattr(args, "tta", False),
+                    infer_batch_size=infer_batch_size,
+                    force_eager_on_masked=use_compile,
                 )
                 by_model_stem = dict(zip(mvsep.STEMS, predictions))
                 selected_predictions: dict[str, Any] = {}
@@ -541,6 +558,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--infer-batch-size",
+        type=int,
+        default=1,
+        help="Number of full chunks to batch together during inference.",
+    )
+    parser.add_argument(
         "--tta",
         action="store_true",
         help="Enable 4-way stereo L/R + polarity flip TTA during inference.",
@@ -548,7 +571,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compile",
         action="store_true",
-        help="Compile RoPE Transformer encoder layers with torch.compile.",
+        help="Compile separator modules with torch.compile.",
+    )
+    parser.add_argument(
+        "--triton",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use fused Triton CUDA kernels when Triton is installed.",
     )
     parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument("--device", default=None, help="Torch device, for example cuda or cpu.")
@@ -576,6 +605,8 @@ def main() -> None:
         raise ValueError("--overlap-seconds must be smaller than --segment-seconds.")
     if args.mask_deadzone < 0.0 or args.mask_deadzone >= 1.0:
         raise ValueError("--mask-deadzone must be in [0, 1).")
+    if args.infer_batch_size <= 0:
+        raise ValueError("--infer-batch-size must be positive.")
     if len(args.stems) != len(set(args.stems)):
         raise ValueError("--stems cannot contain duplicates.")
 
