@@ -275,8 +275,7 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         )
 
     checkpoint = resolve_checkpoint(args, main_dir, mvsep)
-    fallback = _default_model_config(mvsep)
-    config = mvsep.inspect_checkpoint_config(str(checkpoint), fallback)
+    config = mvsep.inspect_checkpoint_config(str(checkpoint))
     config.use_checkpoint = False
 
     if hasattr(args, "segment_seconds"):
@@ -334,7 +333,7 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         parameter.numel() for parameter in model.mask_head.parameters()
     )
     print(
-        f"{config.num_bands}-band Trapezoidal Mel RoPE Transformer "
+        f"{config.num_bands}-band BandSplit RoPE Transformer "
         f"({config.depth}x axial @ dim={config.dim}) parameters: "
         f"{parameter_count / 1e6:.2f}M (split: {split_count / 1e6:.2f}M, "
         f"encoder: {encoder_count / 1e6:.2f}M, mask head: {mask_count / 1e6:.2f}M)"
@@ -415,7 +414,6 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
         raise ValueError("--segment-seconds is too short for the checkpoint STFT window.")
     if overlap < 0 or overlap >= chunk_size:
         raise ValueError("--overlap-seconds must be non-negative and shorter than the segment.")
-    mask_deadzone = float(getattr(args, "mask_deadzone", 0.0))
     infer_batch_size = int(getattr(args, "infer_batch_size", 1))
     use_compile = bool(getattr(args, "compile", False))
     use_triton = bool(getattr(mvsep, "_USE_TRITON_KERNELS", False))
@@ -426,8 +424,7 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
     print(
         f"Inference: device={device}, precision={args.precision}, "
         f"segment={args.segment_seconds:g}s, overlap={overlap_seconds:g}s, "
-        f"batch_size={infer_batch_size}, mask_deadzone={mask_deadzone:g}, "
-        f"tta={getattr(args, 'tta', False)}, compile={use_compile}, "
+        f"batch_size={infer_batch_size}, compile={use_compile}, "
         f"triton={use_triton}"
     )
     print(f"Output stems: {', '.join(args.stems)}")
@@ -453,10 +450,7 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
                     device=device,
                     precision=args.precision,
                     show_progress=False,
-                    mask_deadzone=mask_deadzone,
-                    use_tta=getattr(args, "tta", False),
                     infer_batch_size=infer_batch_size,
-                    force_eager_on_masked=use_compile,
                 )
                 by_model_stem = dict(zip(mvsep.STEMS, predictions))
                 selected_predictions: dict[str, Any] = {}
@@ -548,25 +542,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sliding-window overlap in seconds (default: 0.50 * --segment-seconds).",
     )
     parser.add_argument(
-        "--mask-deadzone",
-        type=float,
-        default=0.0,
-        help=(
-            "Optional inference soft-threshold on estimated vocal magnitude relative "
-            "to mixture in [0, 1). Default 0.0 avoids active-bin shrinkage and "
-            "preserves exact mixture consistency and maximum SDR."
-        ),
-    )
-    parser.add_argument(
         "--infer-batch-size",
         type=int,
         default=1,
         help="Number of full chunks to batch together during inference.",
-    )
-    parser.add_argument(
-        "--tta",
-        action="store_true",
-        help="Enable 4-way stereo L/R + polarity flip TTA during inference.",
     )
     parser.add_argument(
         "--compile",
@@ -603,8 +582,6 @@ def main() -> None:
         raise ValueError("--overlap-seconds cannot be negative.")
     if args.overlap_seconds >= args.segment_seconds:
         raise ValueError("--overlap-seconds must be smaller than --segment-seconds.")
-    if args.mask_deadzone < 0.0 or args.mask_deadzone >= 1.0:
-        raise ValueError("--mask-deadzone must be in [0, 1).")
     if args.infer_batch_size <= 0:
         raise ValueError("--infer-batch-size must be positive.")
     if len(args.stems) != len(set(args.stems)):
