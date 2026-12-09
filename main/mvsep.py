@@ -22,6 +22,18 @@ from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
+try:
+    import triton
+    import triton.language as tl
+
+    TRITON_AVAILABLE = True
+except Exception:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    TRITON_AVAILABLE = False
+
+USE_TRITON_KERNELS: bool = TRITON_AVAILABLE
+
 STEMS = ("vocals", "other")
 AUDIO_EXTENSIONS = (".wav", ".flac")
 VALIDATION_METRIC = "mean_full_track_sdr_v1"
@@ -344,6 +356,5356 @@ def make_istft(
     return audio.reshape(*original_shape, length)
 
 
+# =============================================================================
+# Custom Fused Triton Kernels (enabled by default on CUDA when Triton is available)
+# =============================================================================
+
+
+def _triton_enabled(tensor: torch.Tensor) -> bool:
+    return (
+        USE_TRITON_KERNELS
+        and TRITON_AVAILABLE
+        and tensor.is_cuda
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _autocast_compute_dtype(x: torch.Tensor) -> torch.dtype:
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda")
+    return x.dtype
+
+
+def _rms_norm_eps(
+    x_dtype: torch.dtype,
+    w_dtype: torch.dtype,
+    eps: float | None,
+) -> float:
+    if eps is not None:
+        return float(eps)
+    return float(torch.finfo(torch.promote_types(x_dtype, w_dtype)).eps)
+
+
+def _flatten_row_strides(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, int, int, int, int]:
+    """Return `(x_ref, B, L, stride_b, stride_l)` so row `r = b * L + l` starts at
+    `b * stride_b + l * stride_l` with unit stride along the last dim `D`.
+    Preserves zero-copy views on 3D permuted tensors like `[B*bands, frames, dim]`."""
+    d = x.shape[-1]
+    if x.is_contiguous():
+        return x, x.numel() // d, 1, d, 0
+    if x.ndim == 3 and x.stride(2) == 1:
+        return x, x.shape[0], x.shape[1], x.stride(0), x.stride(1)
+    if x.ndim == 2 and x.stride(1) == 1:
+        return x, x.shape[0], 1, x.stride(0), 0
+    xc = x.contiguous()
+    return xc, xc.numel() // d, 1, d, 0
+
+
+if TRITON_AVAILABLE:
+
+    # -------------------------------------------------------------------------
+    # 1. Fused RMSNorm & Fused Residual-Add + RMSNorm (native strided read,
+    #    direct autocast compute-dtype output, persistent zero-atomic dw bwd)
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_rms_norm_fwd_kernel(
+        X_PTR,
+        W_PTR,
+        Y_PTR,
+        RSTD_PTR,
+        stride_xb,
+        stride_xl,
+        L_X,
+        D,
+        EPS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        b = row // L_X
+        l = row % L_X
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+
+        x = tl.load(X_PTR + b * stride_xb + l * stride_xl + offs, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        w = tl.load(W_PTR + offs, mask=mask, other=0.0).to(tl.float32)
+        mean_sq = tl.sum(x * x, axis=0) * (1.0 / D)
+        rstd = tl.math.rsqrt(mean_sq + EPS)
+        y = (x * rstd) * w
+
+        tl.store(Y_PTR + row * D + offs, y.to(Y_PTR.dtype.element_ty), mask=mask)
+        tl.store(RSTD_PTR + row, rstd)
+
+    @triton.jit
+    def _triton_rms_norm_bwd_kernel(
+        X_PTR,
+        W_PTR,
+        RSTD_PTR,
+        DY_PTR,
+        DX_IN_PTR,
+        DX_PTR,
+        DW_PART_PTR,
+        stride_xb,
+        stride_xl,
+        L_X,
+        N,
+        D,
+        NUM_PROGS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_DX_IN: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        w = tl.load(W_PTR + offs, mask=mask, other=0.0).to(tl.float32)
+        dw_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for row in range(pid, N, NUM_PROGS):
+            b = row // L_X
+            l = row % L_X
+            x = tl.load(
+                X_PTR + b * stride_xb + l * stride_xl + offs, mask=mask, other=0.0
+            ).to(tl.float32)
+            dy = tl.load(DY_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+            rstd = tl.load(RSTD_PTR + row)
+
+            x_hat = x * rstd
+            dw_acc += dy * x_hat
+            dy_w = dy * w
+            dot = tl.sum(dy_w * x_hat, axis=0) * (1.0 / D)
+            dx = (dy_w - x_hat * dot) * rstd
+            if HAS_DX_IN:
+                dx += tl.load(DX_IN_PTR + row * D + offs, mask=mask, other=0.0).to(
+                    tl.float32
+                )
+            tl.store(DX_PTR + row * D + offs, dx.to(DX_PTR.dtype.element_ty), mask=mask)
+
+        tl.store(DW_PART_PTR + pid * D + offs, dw_acc, mask=mask)
+
+    @triton.jit
+    def _triton_add_rms_norm_fwd_kernel(
+        X_PTR,
+        DELTA_PTR,
+        W_PTR,
+        X_OUT_PTR,
+        Y_PTR,
+        RSTD_PTR,
+        KEEP_PTR,
+        KEEP_SCALAR,
+        stride_xb,
+        stride_xl,
+        L_X,
+        ROWS_PER_BATCH,
+        D,
+        EPS: tl.constexpr,
+        KEEP_MODE: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        b = row // L_X
+        l = row % L_X
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+
+        x = tl.load(X_PTR + b * stride_xb + l * stride_xl + offs, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        delta = tl.load(DELTA_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        x_mid = x + delta
+        if KEEP_MODE == 0:
+            x_out = x_mid
+        elif KEEP_MODE == 1:
+            x_out = x + delta * KEEP_SCALAR
+        else:
+            b_idx = row // ROWS_PER_BATCH
+            keep = tl.load(KEEP_PTR + b_idx).to(tl.float32)
+            x_out = x + delta * keep
+        tl.store(
+            X_OUT_PTR + row * D + offs, x_out.to(X_OUT_PTR.dtype.element_ty), mask=mask
+        )
+
+        w = tl.load(W_PTR + offs, mask=mask, other=0.0).to(tl.float32)
+        mean_sq = tl.sum(x_mid * x_mid, axis=0) * (1.0 / D)
+        rstd = tl.math.rsqrt(mean_sq + EPS)
+        y = (x_mid * rstd) * w
+
+        tl.store(Y_PTR + row * D + offs, y.to(Y_PTR.dtype.element_ty), mask=mask)
+        tl.store(RSTD_PTR + row, rstd)
+
+    @triton.jit
+    def _triton_add_rms_norm_bwd_kernel(
+        X_OUT_PTR,
+        DELTA_PTR,
+        W_PTR,
+        RSTD_PTR,
+        DY_PTR,
+        DX_OUT_PTR,
+        DX_PTR,
+        D_DELTA_PTR,
+        DW_PART_PTR,
+        KEEP_PTR,
+        KEEP_SCALAR,
+        stride_db,
+        stride_dl,
+        L_D,
+        ROWS_PER_BATCH,
+        N,
+        D,
+        NUM_PROGS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_DX_OUT: tl.constexpr,
+        KEEP_MODE: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        w = tl.load(W_PTR + offs, mask=mask, other=0.0).to(tl.float32)
+        dw_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for row in range(pid, N, NUM_PROGS):
+            x_out = tl.load(X_OUT_PTR + row * D + offs, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            if KEEP_MODE == 0:
+                x_mid = x_out
+                keep = 1.0
+            elif KEEP_MODE == 1:
+                delta = tl.load(DELTA_PTR + row * D + offs, mask=mask, other=0.0).to(
+                    tl.float32
+                )
+                keep = KEEP_SCALAR
+                x_mid = x_out + delta * (1.0 - keep)
+            else:
+                delta = tl.load(DELTA_PTR + row * D + offs, mask=mask, other=0.0).to(
+                    tl.float32
+                )
+                b_idx = row // ROWS_PER_BATCH
+                keep = tl.load(KEEP_PTR + b_idx).to(tl.float32)
+                x_mid = x_out + delta * (1.0 - keep)
+
+            dy = tl.load(DY_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+            rstd = tl.load(RSTD_PTR + row)
+
+            x_hat = x_mid * rstd
+            dw_acc += dy * x_hat
+            dy_w = dy * w
+            dot = tl.sum(dy_w * x_hat, axis=0) * (1.0 / D)
+            d_norm = (dy_w - x_hat * dot) * rstd
+
+            if HAS_DX_OUT:
+                bd = row // L_D
+                ld = row % L_D
+                dx_o = tl.load(
+                    DX_OUT_PTR + bd * stride_db + ld * stride_dl + offs,
+                    mask=mask,
+                    other=0.0,
+                ).to(tl.float32)
+                dx_pass = d_norm + dx_o
+                if KEEP_MODE == 0:
+                    d_delta = dx_pass
+                else:
+                    d_delta = d_norm + dx_o * keep
+            else:
+                dx_pass = d_norm
+                d_delta = d_norm
+
+            tl.store(
+                DX_PTR + row * D + offs, dx_pass.to(DX_PTR.dtype.element_ty), mask=mask
+            )
+            tl.store(
+                D_DELTA_PTR + row * D + offs,
+                d_delta.to(D_DELTA_PTR.dtype.element_ty),
+                mask=mask,
+            )
+
+        tl.store(DW_PART_PTR + pid * D + offs, dw_acc, mask=mask)
+
+    class _TritonRMSNormFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+            out_dtype: torch.dtype,
+        ) -> torch.Tensor:
+            x_ref, b_k, l_k, stride_b, stride_l = _flatten_row_strides(x)
+            d = x.shape[-1]
+            n = b_k * l_k
+            y = torch.empty(x.shape, device=x.device, dtype=out_dtype)
+            rstd = torch.empty((n,), device=x.device, dtype=torch.float32)
+            block_d = triton.next_power_of_2(d)
+            num_warps = 2 if block_d <= 256 else (4 if block_d <= 1024 else 8)
+            _triton_rms_norm_fwd_kernel[(n,)](
+                x_ref,
+                weight,
+                y,
+                rstd,
+                stride_b,
+                stride_l,
+                l_k,
+                d,
+                EPS=eps,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            ctx.save_for_backward(x_ref, weight, rstd)
+            ctx.meta = (x.shape, x.dtype, b_k, l_k, stride_b, stride_l, d, block_d)
+            return y
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            x_ref, weight, rstd = ctx.saved_tensors
+            x_shape, x_dtype, b_k, l_k, stride_b, stride_l, d, block_d = ctx.meta
+            dy_c = dy.contiguous()
+            n = b_k * l_k
+            dx = torch.empty(x_shape, device=dy.device, dtype=x_dtype)
+            num_progs = min(n, 512)
+            dw_part = torch.empty((num_progs, d), device=dy.device, dtype=torch.float32)
+            num_warps = 4 if block_d <= 1024 else 8
+            _triton_rms_norm_bwd_kernel[(num_progs,)](
+                x_ref,
+                weight,
+                rstd,
+                dy_c,
+                x_ref,
+                dx,
+                dw_part,
+                stride_b,
+                stride_l,
+                l_k,
+                n,
+                d,
+                NUM_PROGS=num_progs,
+                BLOCK_D=block_d,
+                HAS_DX_IN=False,
+                num_warps=num_warps,
+            )
+            dw = dw_part.sum(dim=0).to(dtype=weight.dtype)
+            return dx, dw, None, None
+
+    class _TritonPassRMSNormFn(torch.autograd.Function):
+        """RMSNorm that also forwards a zero-copy residual pass-through `x_pass`
+        so backward fuses `dx_pass + d_rmsnorm` into one kernel with zero `aten::add_`."""
+
+        @staticmethod
+        def forward(
+            ctx,
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+            out_dtype: torch.dtype,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            x_ref, b_k, l_k, stride_b, stride_l = _flatten_row_strides(x)
+            d = x.shape[-1]
+            n = b_k * l_k
+            y = torch.empty(x.shape, device=x.device, dtype=out_dtype)
+            rstd = torch.empty((n,), device=x.device, dtype=torch.float32)
+            block_d = triton.next_power_of_2(d)
+            num_warps = 2 if block_d <= 256 else (4 if block_d <= 1024 else 8)
+            _triton_rms_norm_fwd_kernel[(n,)](
+                x_ref,
+                weight,
+                y,
+                rstd,
+                stride_b,
+                stride_l,
+                l_k,
+                d,
+                EPS=eps,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            ctx.save_for_backward(x_ref, weight, rstd)
+            ctx.meta = (x.shape, x.dtype, b_k, l_k, stride_b, stride_l, d, block_d)
+            return x.view_as(x), y
+
+        @staticmethod
+        def backward(ctx, dx_pass: torch.Tensor | None, dy: torch.Tensor | None):
+            if dy is None:
+                return dx_pass, None, None, None
+            x_ref, weight, rstd = ctx.saved_tensors
+            x_shape, x_dtype, b_k, l_k, stride_b, stride_l, d, block_d = ctx.meta
+            dy_c = dy.contiguous()
+            has_dx_in = dx_pass is not None
+            dx_in_c = dx_pass.contiguous() if has_dx_in else x_ref
+            n = b_k * l_k
+            dx = torch.empty(x_shape, device=dy.device, dtype=x_dtype)
+            num_progs = min(n, 512)
+            dw_part = torch.empty((num_progs, d), device=dy.device, dtype=torch.float32)
+            num_warps = 4 if block_d <= 1024 else 8
+            _triton_rms_norm_bwd_kernel[(num_progs,)](
+                x_ref,
+                weight,
+                rstd,
+                dy_c,
+                dx_in_c,
+                dx,
+                dw_part,
+                stride_b,
+                stride_l,
+                l_k,
+                n,
+                d,
+                NUM_PROGS=num_progs,
+                BLOCK_D=block_d,
+                HAS_DX_IN=has_dx_in,
+                num_warps=num_warps,
+            )
+            dw = dw_part.sum(dim=0).to(dtype=weight.dtype)
+            return dx, dw, None, None
+
+    class _TritonAddRMSNormFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            x: torch.Tensor,
+            delta: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+            out_dtype: torch.dtype,
+            keep: torch.Tensor | float | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            x_ref, b_k, l_k, stride_b, stride_l = _flatten_row_strides(x)
+            delta_c = delta.contiguous()
+            d = x.shape[-1]
+            n = b_k * l_k
+            x_out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+            y = torch.empty(x.shape, device=x.device, dtype=out_dtype)
+            rstd = torch.empty((n,), device=x.device, dtype=torch.float32)
+            if keep is None:
+                keep_mode = 0
+                keep_t = rstd
+                keep_s = 1.0
+                rows_per_batch = n
+            elif isinstance(keep, torch.Tensor):
+                keep_mode = 2
+                keep_t = keep.reshape(-1).contiguous()
+                keep_s = 1.0
+                rows_per_batch = n // keep_t.shape[0]
+            else:
+                keep_mode = 1
+                keep_t = rstd
+                keep_s = float(keep)
+                rows_per_batch = n
+            block_d = triton.next_power_of_2(d)
+            num_warps = 4 if block_d <= 1024 else 8
+            _triton_add_rms_norm_fwd_kernel[(n,)](
+                x_ref,
+                delta_c,
+                weight,
+                x_out,
+                y,
+                rstd,
+                keep_t,
+                keep_s,
+                stride_b,
+                stride_l,
+                l_k,
+                rows_per_batch,
+                d,
+                EPS=eps,
+                KEEP_MODE=keep_mode,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            if keep_mode == 0:
+                ctx.save_for_backward(x_out, weight, rstd)
+            elif keep_mode == 1:
+                ctx.save_for_backward(x_out, delta_c, weight, rstd)
+            else:
+                ctx.save_for_backward(x_out, delta_c, weight, rstd, keep_t)
+            ctx.meta = (
+                x.shape,
+                x.dtype,
+                delta.dtype,
+                n,
+                d,
+                block_d,
+                keep_mode,
+                keep_s,
+                rows_per_batch,
+            )
+            return x_out, y
+
+        @staticmethod
+        def backward(ctx, dx_out: torch.Tensor | None, dy: torch.Tensor | None):
+            (
+                x_shape,
+                x_dtype,
+                delta_dtype,
+                n,
+                d,
+                block_d,
+                keep_mode,
+                keep_s,
+                rows_per_batch,
+            ) = ctx.meta
+            if keep_mode == 0:
+                x_out, weight, rstd = ctx.saved_tensors
+                delta_c = x_out
+                keep_t = rstd
+            elif keep_mode == 1:
+                x_out, delta_c, weight, rstd = ctx.saved_tensors
+                keep_t = rstd
+            else:
+                x_out, delta_c, weight, rstd, keep_t = ctx.saved_tensors
+            if dy is None:
+                if dx_out is None:
+                    return None, None, None, None, None, None
+                if keep_mode == 0:
+                    d_delta = dx_out.to(dtype=delta_dtype)
+                elif keep_mode == 1:
+                    d_delta = (dx_out * keep_s).to(dtype=delta_dtype)
+                else:
+                    bsz = keep_t.shape[0]
+                    d_delta = (
+                        dx_out.reshape(bsz, -1, d) * keep_t.view(bsz, 1, 1)
+                    ).reshape(x_shape).to(dtype=delta_dtype)
+                return dx_out, d_delta, None, None, None, None
+
+            dy_c = dy.contiguous()
+            has_dx_out = dx_out is not None
+            if has_dx_out:
+                dx_out_ref, _bd, ld, stride_db, stride_dl = _flatten_row_strides(dx_out)
+            else:
+                dx_out_ref, ld, stride_db, stride_dl = x_out, 1, d, d
+            dx = torch.empty(x_shape, device=dy.device, dtype=x_dtype)
+            d_delta = torch.empty(x_shape, device=dy.device, dtype=delta_dtype)
+            num_progs = min(n, 512)
+            dw_part = torch.empty((num_progs, d), device=dy.device, dtype=torch.float32)
+            num_warps = 4 if block_d <= 1024 else 8
+            _triton_add_rms_norm_bwd_kernel[(num_progs,)](
+                x_out,
+                delta_c,
+                weight,
+                rstd,
+                dy_c,
+                dx_out_ref,
+                dx,
+                d_delta,
+                dw_part,
+                keep_t,
+                keep_s,
+                stride_db,
+                stride_dl,
+                ld,
+                rows_per_batch,
+                n,
+                d,
+                NUM_PROGS=num_progs,
+                BLOCK_D=block_d,
+                HAS_DX_OUT=has_dx_out,
+                KEEP_MODE=keep_mode,
+                num_warps=num_warps,
+            )
+            dw = dw_part.sum(dim=0).to(dtype=weight.dtype)
+            return dx, d_delta, dw, None, None, None
+
+    # -------------------------------------------------------------------------
+    # 2. Mega-Fused QK-RMSNorm + RoPE + FlashAttention + SigmoidGate (bf16/fp16)
+    #    + Split Fused QKVGPrep & AttnTransposeGate (fp32 / dropout / fallback)
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_mega_attn_fwd_kernel(
+        QKVG,
+        QW,
+        KW,
+        COS,
+        SIN,
+        KEY_MASK,
+        OUT,
+        RAW_O,
+        LSE,
+        stride_qb,
+        stride_ql,
+        stride_ob,
+        stride_ol,
+        stride_mb,
+        stride_ml,
+        B,
+        L,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        EPS: tl.constexpr,
+        SM_SCALE: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        SAVE_BWD: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        b = pid_bh // H
+        h = pid_bh % H
+        D = H * HEAD_DIM
+        base_b = b * stride_qb
+        h_off = h * HEAD_DIM
+
+        offs_h = tl.arange(0, HALF_DIM)
+        offs_d = tl.arange(0, HEAD_DIM)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < L
+
+        qw1 = tl.load(QW + offs_h).to(tl.float32)
+        qw2 = tl.load(QW + HALF_DIM + offs_h).to(tl.float32)
+        kw1 = tl.load(KW + offs_h).to(tl.float32)
+        kw2 = tl.load(KW + HALF_DIM + offs_h).to(tl.float32)
+
+        q_base = QKVG + base_b + offs_m[:, None] * stride_ql + h_off
+        q1_raw = tl.load(q_base + offs_h[None, :], mask=mask_m[:, None], other=0.0).to(
+            tl.float32
+        )
+        q2_raw = tl.load(
+            q_base + HALF_DIM + offs_h[None, :], mask=mask_m[:, None], other=0.0
+        ).to(tl.float32)
+        q_rstd = tl.math.rsqrt(
+            (tl.sum(q1_raw * q1_raw + q2_raw * q2_raw, axis=1) * (1.0 / HEAD_DIM))[
+                :, None
+            ]
+            + EPS
+        )
+        q1_n = q1_raw * q_rstd * qw1
+        q2_n = q2_raw * q_rstd * qw2
+        cs_m = offs_m[:, None] * HALF_DIM + offs_h[None, :]
+        cos_m = tl.load(COS + cs_m, mask=mask_m[:, None], other=1.0).to(tl.float32)
+        sin_m = tl.load(SIN + cs_m, mask=mask_m[:, None], other=0.0).to(tl.float32)
+        q1_rot = (q1_n * cos_m - q2_n * sin_m).to(QKVG.dtype.element_ty)
+        q2_rot = (q2_n * cos_m + q1_n * sin_m).to(QKVG.dtype.element_ty)
+
+        inv_ln2 = 1.4426950408889634
+        qk_scale = SM_SCALE * inv_ln2
+
+        m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+        for start_n in range(0, L, BLOCK_N):
+            offs_n = start_n + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < L
+
+            k_base = QKVG + base_b + offs_n[:, None] * stride_ql + D + h_off
+            k1_raw = tl.load(
+                k_base + offs_h[None, :], mask=mask_n[:, None], other=0.0
+            ).to(tl.float32)
+            k2_raw = tl.load(
+                k_base + HALF_DIM + offs_h[None, :], mask=mask_n[:, None], other=0.0
+            ).to(tl.float32)
+            k_rstd = tl.math.rsqrt(
+                (tl.sum(k1_raw * k1_raw + k2_raw * k2_raw, axis=1) * (1.0 / HEAD_DIM))[
+                    :, None
+                ]
+                + EPS
+            )
+            k1_n = k1_raw * k_rstd * kw1
+            k2_n = k2_raw * k_rstd * kw2
+            cs_n = offs_n[:, None] * HALF_DIM + offs_h[None, :]
+            cos_n = tl.load(COS + cs_n, mask=mask_n[:, None], other=1.0).to(tl.float32)
+            sin_n = tl.load(SIN + cs_n, mask=mask_n[:, None], other=0.0).to(tl.float32)
+            k1_rot = (k1_n * cos_n - k2_n * sin_n).to(QKVG.dtype.element_ty)
+            k2_rot = (k2_n * cos_n + k1_n * sin_n).to(QKVG.dtype.element_ty)
+
+            s = tl.dot(q1_rot, tl.trans(k1_rot), out_dtype=tl.float32)
+            s = tl.dot(q2_rot, tl.trans(k2_rot), acc=s, out_dtype=tl.float32)
+            if HAS_MASK:
+                km = (
+                    tl.load(
+                        KEY_MASK + b * stride_mb + offs_n * stride_ml,
+                        mask=mask_n,
+                        other=0,
+                    )
+                    != 0
+                )
+                valid_k = mask_n & km
+            else:
+                valid_k = mask_n
+            s = tl.where(valid_k[None, :], s * qk_scale, float("-inf"))
+
+            m_ij = tl.maximum(m_i, tl.max(s, axis=1))
+            has_any = m_ij > float("-inf")
+            m_ij_safe = tl.where(has_any, m_ij, 0.0)
+            p = tl.where(
+                valid_k[None, :] & has_any[:, None],
+                tl.math.exp2(s - m_ij_safe[:, None]),
+                0.0,
+            )
+            alpha = tl.where(m_i > float("-inf"), tl.math.exp2(m_i - m_ij_safe), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+
+            v = tl.load(
+                QKVG
+                + base_b
+                + offs_n[:, None] * stride_ql
+                + 2 * D
+                + h_off
+                + offs_d[None, :],
+                mask=mask_n[:, None],
+                other=0.0,
+            )
+            acc = tl.dot(p.to(QKVG.dtype.element_ty), v, acc=acc, out_dtype=tl.float32)
+            m_i = m_ij
+
+        has_valid = (m_i > float("-inf")) & (l_i > 0.0)
+        l_safe = tl.where(has_valid, l_i, 1.0)
+        o = tl.where(has_valid[:, None], acc * (1.0 / l_safe[:, None]), 0.0)
+        out_ptrs = (
+            b * stride_ob + offs_m[:, None] * stride_ol + h_off + offs_d[None, :]
+        )
+
+        if SAVE_BWD:
+            lse_i = tl.where(has_valid, m_i + tl.math.log2(l_safe), 0.0)
+            tl.store(
+                RAW_O + out_ptrs, o.to(RAW_O.dtype.element_ty), mask=mask_m[:, None]
+            )
+            tl.store(LSE + pid_bh * L + offs_m, lse_i, mask=mask_m)
+
+        gate = tl.load(
+            QKVG
+            + base_b
+            + offs_m[:, None] * stride_ql
+            + 3 * D
+            + h_off
+            + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        gated = (o * tl.sigmoid(gate)).to(OUT.dtype.element_ty)
+        tl.store(OUT + out_ptrs, gated, mask=mask_m[:, None])
+
+    @triton.jit
+    def _triton_mega_attn_bwd_dq_kernel(
+        QKVG,
+        QW,
+        KW,
+        COS,
+        SIN,
+        KEY_MASK,
+        RAW_O,
+        LSE,
+        D_OUT,
+        D_QKVG,
+        DELTA,
+        DO_BUF,
+        QROT_BUF,
+        DQW_PART,
+        stride_qb,
+        stride_ql,
+        stride_ob,
+        stride_ol,
+        stride_dqb,
+        stride_dql,
+        stride_mb,
+        stride_ml,
+        B,
+        L,
+        NUM_PROGS: tl.constexpr,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        EPS: tl.constexpr,
+        SM_SCALE: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        num_m = tl.cdiv(L, BLOCK_M)
+        total = B * H * num_m
+        D = H * HEAD_DIM
+
+        offs_h = tl.arange(0, HALF_DIM)
+        offs_d = tl.arange(0, HEAD_DIM)
+        qw1 = tl.load(QW + offs_h).to(tl.float32)
+        qw2 = tl.load(QW + HALF_DIM + offs_h).to(tl.float32)
+        kw1 = tl.load(KW + offs_h).to(tl.float32)
+        kw2 = tl.load(KW + HALF_DIM + offs_h).to(tl.float32)
+        dqw1_acc = tl.zeros([HALF_DIM], dtype=tl.float32)
+        dqw2_acc = tl.zeros([HALF_DIM], dtype=tl.float32)
+
+        inv_ln2 = 1.4426950408889634
+        qk_scale = SM_SCALE * inv_ln2
+
+        for task in range(pid, total, NUM_PROGS):
+            pid_m = task % num_m
+            pid_bh = task // num_m
+            b = pid_bh // H
+            h = pid_bh % H
+            base_b = b * stride_qb
+            h_off = h * HEAD_DIM
+
+            offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+            mask_m = offs_m < L
+
+            out_off = (
+                b * stride_ob + offs_m[:, None] * stride_ol + h_off + offs_d[None, :]
+            )
+            o_f = tl.load(RAW_O + out_off, mask=mask_m[:, None], other=0.0).to(
+                tl.float32
+            )
+            d_gated = tl.load(D_OUT + out_off, mask=mask_m[:, None], other=0.0).to(
+                tl.float32
+            )
+            gate = tl.load(
+                QKVG
+                + base_b
+                + offs_m[:, None] * stride_ql
+                + 3 * D
+                + h_off
+                + offs_d[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            sig = tl.sigmoid(gate)
+            d_gate = d_gated * o_f * sig * (1.0 - sig)
+            do_f = d_gated * sig
+            delta_m = tl.sum(do_f * o_f, axis=1)
+            tl.store(
+                D_QKVG
+                + b * stride_dqb
+                + offs_m[:, None] * stride_dql
+                + 3 * D
+                + h_off
+                + offs_d[None, :],
+                d_gate.to(D_QKVG.dtype.element_ty),
+                mask=mask_m[:, None],
+            )
+            tl.store(DELTA + pid_bh * L + offs_m, delta_m, mask=mask_m)
+            do_cast = do_f.to(QKVG.dtype.element_ty)
+            bhl_base = pid_bh * L * HEAD_DIM + offs_m[:, None] * HEAD_DIM
+            tl.store(DO_BUF + bhl_base + offs_d[None, :], do_cast, mask=mask_m[:, None])
+
+            q_base = QKVG + base_b + offs_m[:, None] * stride_ql + h_off
+            q1_raw = tl.load(
+                q_base + offs_h[None, :], mask=mask_m[:, None], other=0.0
+            ).to(tl.float32)
+            q2_raw = tl.load(
+                q_base + HALF_DIM + offs_h[None, :], mask=mask_m[:, None], other=0.0
+            ).to(tl.float32)
+            q_rstd = tl.math.rsqrt(
+                (tl.sum(q1_raw * q1_raw + q2_raw * q2_raw, axis=1) * (1.0 / HEAD_DIM))[
+                    :, None
+                ]
+                + EPS
+            )
+            q1_norm = q1_raw * q_rstd
+            q2_norm = q2_raw * q_rstd
+            cs_m = offs_m[:, None] * HALF_DIM + offs_h[None, :]
+            cos_m = tl.load(COS + cs_m, mask=mask_m[:, None], other=1.0).to(tl.float32)
+            sin_m = tl.load(SIN + cs_m, mask=mask_m[:, None], other=0.0).to(tl.float32)
+            q1_rot = ((q1_norm * qw1) * cos_m - (q2_norm * qw2) * sin_m).to(
+                QKVG.dtype.element_ty
+            )
+            q2_rot = ((q2_norm * qw2) * cos_m + (q1_norm * qw1) * sin_m).to(
+                QKVG.dtype.element_ty
+            )
+            tl.store(QROT_BUF + bhl_base + offs_h[None, :], q1_rot, mask=mask_m[:, None])
+            tl.store(
+                QROT_BUF + bhl_base + HALF_DIM + offs_h[None, :],
+                q2_rot,
+                mask=mask_m[:, None],
+            )
+            lse_m = tl.load(LSE + pid_bh * L + offs_m, mask=mask_m, other=0.0)
+
+            dq1_rot = tl.zeros([BLOCK_M, HALF_DIM], dtype=tl.float32)
+            dq2_rot = tl.zeros([BLOCK_M, HALF_DIM], dtype=tl.float32)
+
+            for start_n in range(0, L, BLOCK_N):
+                offs_n = start_n + tl.arange(0, BLOCK_N)
+                mask_n = offs_n < L
+                k_base = QKVG + base_b + offs_n[:, None] * stride_ql + D + h_off
+                k1_raw = tl.load(
+                    k_base + offs_h[None, :], mask=mask_n[:, None], other=0.0
+                ).to(tl.float32)
+                k2_raw = tl.load(
+                    k_base + HALF_DIM + offs_h[None, :], mask=mask_n[:, None], other=0.0
+                ).to(tl.float32)
+                k_rstd = tl.math.rsqrt(
+                    (
+                        tl.sum(k1_raw * k1_raw + k2_raw * k2_raw, axis=1)
+                        * (1.0 / HEAD_DIM)
+                    )[:, None]
+                    + EPS
+                )
+                cs_n = offs_n[:, None] * HALF_DIM + offs_h[None, :]
+                cos_n = tl.load(COS + cs_n, mask=mask_n[:, None], other=1.0).to(
+                    tl.float32
+                )
+                sin_n = tl.load(SIN + cs_n, mask=mask_n[:, None], other=0.0).to(
+                    tl.float32
+                )
+                k1_rot = (
+                    (k1_raw * k_rstd * kw1) * cos_n - (k2_raw * k_rstd * kw2) * sin_n
+                ).to(QKVG.dtype.element_ty)
+                k2_rot = (
+                    (k2_raw * k_rstd * kw2) * cos_n + (k1_raw * k_rstd * kw1) * sin_n
+                ).to(QKVG.dtype.element_ty)
+
+                s = tl.dot(q1_rot, tl.trans(k1_rot), out_dtype=tl.float32)
+                s = tl.dot(q2_rot, tl.trans(k2_rot), acc=s, out_dtype=tl.float32)
+                if HAS_MASK:
+                    km = (
+                        tl.load(
+                            KEY_MASK + b * stride_mb + offs_n * stride_ml,
+                            mask=mask_n,
+                            other=0,
+                        )
+                        != 0
+                    )
+                    valid_k = mask_n & km
+                else:
+                    valid_k = mask_n
+                p = tl.where(
+                    valid_k[None, :] & mask_m[:, None],
+                    tl.math.exp2(s * qk_scale - lse_m[:, None]),
+                    0.0,
+                )
+
+                v = tl.load(
+                    QKVG
+                    + base_b
+                    + offs_n[:, None] * stride_ql
+                    + 2 * D
+                    + h_off
+                    + offs_d[None, :],
+                    mask=mask_n[:, None],
+                    other=0.0,
+                )
+                dp = tl.dot(do_cast, tl.trans(v), out_dtype=tl.float32)
+                ds = (p * (dp - delta_m[:, None]) * SM_SCALE).to(QKVG.dtype.element_ty)
+
+                dq1_rot = tl.dot(ds, k1_rot, acc=dq1_rot, out_dtype=tl.float32)
+                dq2_rot = tl.dot(ds, k2_rot, acc=dq2_rot, out_dtype=tl.float32)
+
+            dq1_w = dq1_rot * cos_m + dq2_rot * sin_m
+            dq2_w = dq2_rot * cos_m - dq1_rot * sin_m
+            dqw1_acc += tl.sum(tl.where(mask_m[:, None], dq1_w * q1_norm, 0.0), axis=0)
+            dqw2_acc += tl.sum(tl.where(mask_m[:, None], dq2_w * q2_norm, 0.0), axis=0)
+            dq1_n = dq1_w * qw1
+            dq2_n = dq2_w * qw2
+            q_dot = (
+                tl.sum(dq1_n * q1_norm + dq2_n * q2_norm, axis=1) * (1.0 / HEAD_DIM)
+            )[:, None]
+            dq_base = D_QKVG + b * stride_dqb + offs_m[:, None] * stride_dql + h_off
+            tl.store(
+                dq_base + offs_h[None, :],
+                ((dq1_n - q1_norm * q_dot) * q_rstd).to(D_QKVG.dtype.element_ty),
+                mask=mask_m[:, None],
+            )
+            tl.store(
+                dq_base + HALF_DIM + offs_h[None, :],
+                ((dq2_n - q2_norm * q_dot) * q_rstd).to(D_QKVG.dtype.element_ty),
+                mask=mask_m[:, None],
+            )
+
+        tl.store(DQW_PART + pid * HEAD_DIM + offs_h, dqw1_acc)
+        tl.store(DQW_PART + pid * HEAD_DIM + HALF_DIM + offs_h, dqw2_acc)
+
+    @triton.jit
+    def _triton_mega_attn_bwd_dkv_kernel(
+        QKVG,
+        KW,
+        COS,
+        SIN,
+        KEY_MASK,
+        LSE,
+        DO_BUF,
+        QROT_BUF,
+        DELTA,
+        D_QKVG,
+        DKW_PART,
+        stride_qb,
+        stride_ql,
+        stride_dqb,
+        stride_dql,
+        stride_mb,
+        stride_ml,
+        B,
+        L,
+        NUM_PROGS: tl.constexpr,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        EPS: tl.constexpr,
+        SM_SCALE: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        num_n = tl.cdiv(L, BLOCK_N)
+        total = B * H * num_n
+        D = H * HEAD_DIM
+
+        offs_h = tl.arange(0, HALF_DIM)
+        offs_d = tl.arange(0, HEAD_DIM)
+        kw1 = tl.load(KW + offs_h).to(tl.float32)
+        kw2 = tl.load(KW + HALF_DIM + offs_h).to(tl.float32)
+        dkw1_acc = tl.zeros([HALF_DIM], dtype=tl.float32)
+        dkw2_acc = tl.zeros([HALF_DIM], dtype=tl.float32)
+
+        inv_ln2 = 1.4426950408889634
+        qk_scale = SM_SCALE * inv_ln2
+
+        for task in range(pid, total, NUM_PROGS):
+            pid_n = task % num_n
+            pid_bh = task // num_n
+            b = pid_bh // H
+            h = pid_bh % H
+            base_b = b * stride_qb
+            h_off = h * HEAD_DIM
+
+            offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < L
+
+            k_base = QKVG + base_b + offs_n[:, None] * stride_ql + D + h_off
+            k1_raw = tl.load(
+                k_base + offs_h[None, :], mask=mask_n[:, None], other=0.0
+            ).to(tl.float32)
+            k2_raw = tl.load(
+                k_base + HALF_DIM + offs_h[None, :], mask=mask_n[:, None], other=0.0
+            ).to(tl.float32)
+            k_rstd = tl.math.rsqrt(
+                (tl.sum(k1_raw * k1_raw + k2_raw * k2_raw, axis=1) * (1.0 / HEAD_DIM))[
+                    :, None
+                ]
+                + EPS
+            )
+            k1_norm = k1_raw * k_rstd
+            k2_norm = k2_raw * k_rstd
+            cs_n = offs_n[:, None] * HALF_DIM + offs_h[None, :]
+            cos_n = tl.load(COS + cs_n, mask=mask_n[:, None], other=1.0).to(tl.float32)
+            sin_n = tl.load(SIN + cs_n, mask=mask_n[:, None], other=0.0).to(tl.float32)
+            k1_rot = ((k1_norm * kw1) * cos_n - (k2_norm * kw2) * sin_n).to(
+                QKVG.dtype.element_ty
+            )
+            k2_rot = ((k2_norm * kw2) * cos_n + (k1_norm * kw1) * sin_n).to(
+                QKVG.dtype.element_ty
+            )
+            v = tl.load(
+                QKVG
+                + base_b
+                + offs_n[:, None] * stride_ql
+                + 2 * D
+                + h_off
+                + offs_d[None, :],
+                mask=mask_n[:, None],
+                other=0.0,
+            )
+
+            if HAS_MASK:
+                km = (
+                    tl.load(
+                        KEY_MASK + b * stride_mb + offs_n * stride_ml,
+                        mask=mask_n,
+                        other=0,
+                    )
+                    != 0
+                )
+                valid_k = mask_n & km
+            else:
+                valid_k = mask_n
+
+            dk1_rot = tl.zeros([BLOCK_N, HALF_DIM], dtype=tl.float32)
+            dk2_rot = tl.zeros([BLOCK_N, HALF_DIM], dtype=tl.float32)
+            dv_acc = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
+
+            bhl_head = pid_bh * L * HEAD_DIM
+            for start_m in range(0, L, BLOCK_M):
+                offs_m = start_m + tl.arange(0, BLOCK_M)
+                mask_m = offs_m < L
+                bhl_m = bhl_head + offs_m[:, None] * HEAD_DIM
+
+                q1_rot = tl.load(
+                    QROT_BUF + bhl_m + offs_h[None, :], mask=mask_m[:, None], other=0.0
+                )
+                q2_rot = tl.load(
+                    QROT_BUF + bhl_m + HALF_DIM + offs_h[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                )
+
+                s = tl.dot(q1_rot, tl.trans(k1_rot), out_dtype=tl.float32)
+                s = tl.dot(q2_rot, tl.trans(k2_rot), acc=s, out_dtype=tl.float32)
+                lse_m = tl.load(LSE + pid_bh * L + offs_m, mask=mask_m, other=0.0)
+                p = tl.where(
+                    valid_k[None, :] & mask_m[:, None],
+                    tl.math.exp2(s * qk_scale - lse_m[:, None]),
+                    0.0,
+                )
+
+                do_cast = tl.load(
+                    DO_BUF + bhl_m + offs_d[None, :], mask=mask_m[:, None], other=0.0
+                )
+
+                dv_acc = tl.dot(
+                    tl.trans(p.to(QKVG.dtype.element_ty)),
+                    do_cast,
+                    acc=dv_acc,
+                    out_dtype=tl.float32,
+                )
+
+                dp = tl.dot(do_cast, tl.trans(v), out_dtype=tl.float32)
+                delta_m = tl.load(DELTA + pid_bh * L + offs_m, mask=mask_m, other=0.0)
+                ds_t = tl.trans(
+                    (p * (dp - delta_m[:, None]) * SM_SCALE).to(QKVG.dtype.element_ty)
+                )
+
+                dk1_rot = tl.dot(ds_t, q1_rot, acc=dk1_rot, out_dtype=tl.float32)
+                dk2_rot = tl.dot(ds_t, q2_rot, acc=dk2_rot, out_dtype=tl.float32)
+
+            dk1_w = dk1_rot * cos_n + dk2_rot * sin_n
+            dk2_w = dk2_rot * cos_n - dk1_rot * sin_n
+            dkw1_acc += tl.sum(tl.where(mask_n[:, None], dk1_w * k1_norm, 0.0), axis=0)
+            dkw2_acc += tl.sum(tl.where(mask_n[:, None], dk2_w * k2_norm, 0.0), axis=0)
+            dk1_n = dk1_w * kw1
+            dk2_n = dk2_w * kw2
+            k_dot = (
+                tl.sum(dk1_n * k1_norm + dk2_n * k2_norm, axis=1) * (1.0 / HEAD_DIM)
+            )[:, None]
+            dk_base = D_QKVG + b * stride_dqb + offs_n[:, None] * stride_dql + D + h_off
+            tl.store(
+                dk_base + offs_h[None, :],
+                ((dk1_n - k1_norm * k_dot) * k_rstd).to(D_QKVG.dtype.element_ty),
+                mask=mask_n[:, None],
+            )
+            tl.store(
+                dk_base + HALF_DIM + offs_h[None, :],
+                ((dk2_n - k2_norm * k_dot) * k_rstd).to(D_QKVG.dtype.element_ty),
+                mask=mask_n[:, None],
+            )
+            tl.store(
+                D_QKVG
+                + b * stride_dqb
+                + offs_n[:, None] * stride_dql
+                + 2 * D
+                + h_off
+                + offs_d[None, :],
+                dv_acc.to(D_QKVG.dtype.element_ty),
+                mask=mask_n[:, None],
+            )
+
+        tl.store(DKW_PART + pid * HEAD_DIM + offs_h, dkw1_acc)
+        tl.store(DKW_PART + pid * HEAD_DIM + HALF_DIM + offs_h, dkw2_acc)
+
+    class _TritonMegaGatedRoPEAttnFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            qkvg: torch.Tensor,
+            qw: torch.Tensor,
+            kw: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            key_mask: torch.Tensor | None,
+            num_heads: int,
+            eps: float,
+        ) -> torch.Tensor:
+            qkvg_c = qkvg.contiguous()
+            b, l, four_d = qkvg_c.shape
+            dim = four_d // 4
+            head_dim = dim // num_heads
+            half_dim = head_dim // 2
+            out = torch.empty((b, l, dim), device=qkvg.device, dtype=qkvg_c.dtype)
+            save_bwd = qkvg.requires_grad or qw.requires_grad or kw.requires_grad
+            raw_o = (
+                torch.empty_like(out)
+                if save_bwd
+                else torch.empty(1, device=qkvg.device, dtype=qkvg_c.dtype)
+            )
+            lse = (
+                torch.empty((b, num_heads, l), device=qkvg.device, dtype=torch.float32)
+                if save_bwd
+                else torch.empty(1, device=qkvg.device, dtype=torch.float32)
+            )
+            has_mask = key_mask is not None
+            km_c = (
+                key_mask.to(device=qkvg.device, dtype=torch.bool).contiguous()
+                if has_mask
+                else torch.empty(1, device=qkvg.device, dtype=torch.bool)
+            )
+            bm = 128 if head_dim <= 32 else 64
+            bn = 64
+            grid = (b * num_heads, triton.cdiv(l, bm))
+            _triton_mega_attn_fwd_kernel[grid](
+                qkvg_c,
+                qw,
+                kw,
+                cos,
+                sin,
+                km_c,
+                out,
+                raw_o,
+                lse,
+                qkvg_c.stride(0),
+                qkvg_c.stride(1),
+                out.stride(0),
+                out.stride(1),
+                km_c.stride(0) if has_mask else 0,
+                km_c.stride(1) if has_mask else 0,
+                b,
+                l,
+                H=num_heads,
+                HEAD_DIM=head_dim,
+                HALF_DIM=half_dim,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                EPS=eps,
+                SM_SCALE=1.0 / math.sqrt(head_dim),
+                HAS_MASK=has_mask,
+                SAVE_BWD=save_bwd,
+                num_warps=4,
+                num_stages=2,
+            )
+            ctx.save_for_backward(qkvg_c, qw, kw, cos, sin, km_c, raw_o, lse)
+            ctx.meta = (b, l, num_heads, head_dim, half_dim, eps, has_mask)
+            return out
+
+        @staticmethod
+        def backward(ctx, d_out: torch.Tensor):
+            qkvg_c, qw, kw, cos, sin, km_c, raw_o, lse = ctx.saved_tensors
+            b, l, num_heads, head_dim, half_dim, eps, has_mask = ctx.meta
+            d_out_c = d_out.contiguous()
+            dqkvg = torch.empty_like(qkvg_c)
+            delta = torch.empty(
+                (b, num_heads, l), device=qkvg_c.device, dtype=torch.float32
+            )
+            do_buf = torch.empty(
+                (b, num_heads, l, head_dim), device=qkvg_c.device, dtype=qkvg_c.dtype
+            )
+            qrot_buf = torch.empty_like(do_buf)
+            bm = 64 if head_dim <= 32 else 32
+            bn = 64 if head_dim <= 32 else 32
+            num_m = triton.cdiv(l, bm)
+            num_n = triton.cdiv(l, bn)
+            np_q = min(b * num_heads * num_m, 256)
+            np_kv = min(b * num_heads * num_n, 256)
+            dqw_part = torch.empty(
+                (np_q, head_dim), device=qkvg_c.device, dtype=torch.float32
+            )
+            dkw_part = torch.empty(
+                (np_kv, head_dim), device=qkvg_c.device, dtype=torch.float32
+            )
+            sm_scale = 1.0 / math.sqrt(head_dim)
+            _triton_mega_attn_bwd_dq_kernel[(np_q,)](
+                qkvg_c,
+                qw,
+                kw,
+                cos,
+                sin,
+                km_c,
+                raw_o,
+                lse,
+                d_out_c,
+                dqkvg,
+                delta,
+                do_buf,
+                qrot_buf,
+                dqw_part,
+                qkvg_c.stride(0),
+                qkvg_c.stride(1),
+                d_out_c.stride(0),
+                d_out_c.stride(1),
+                dqkvg.stride(0),
+                dqkvg.stride(1),
+                km_c.stride(0) if has_mask else 0,
+                km_c.stride(1) if has_mask else 0,
+                b,
+                l,
+                NUM_PROGS=np_q,
+                H=num_heads,
+                HEAD_DIM=head_dim,
+                HALF_DIM=half_dim,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                EPS=eps,
+                SM_SCALE=sm_scale,
+                HAS_MASK=has_mask,
+                num_warps=4,
+                num_stages=3,
+            )
+            _triton_mega_attn_bwd_dkv_kernel[(np_kv,)](
+                qkvg_c,
+                kw,
+                cos,
+                sin,
+                km_c,
+                lse,
+                do_buf,
+                qrot_buf,
+                delta,
+                dqkvg,
+                dkw_part,
+                qkvg_c.stride(0),
+                qkvg_c.stride(1),
+                dqkvg.stride(0),
+                dqkvg.stride(1),
+                km_c.stride(0) if has_mask else 0,
+                km_c.stride(1) if has_mask else 0,
+                b,
+                l,
+                NUM_PROGS=np_kv,
+                H=num_heads,
+                HEAD_DIM=head_dim,
+                HALF_DIM=half_dim,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                EPS=eps,
+                SM_SCALE=sm_scale,
+                HAS_MASK=has_mask,
+                num_warps=4,
+                num_stages=3,
+            )
+            dqw = dqw_part.sum(dim=0).to(dtype=qw.dtype)
+            dkw = dkw_part.sum(dim=0).to(dtype=kw.dtype)
+            return dqkvg, dqw, dkw, None, None, None, None, None
+
+    # Split Fused QKVGPrep + AttnTransposeGate (used in fp32, dropout > 0, or general head_dim)
+    @triton.jit
+    def _triton_qkvg_prep_fwd_kernel(
+        QKVG,
+        QW,
+        KW,
+        COS,
+        SIN,
+        Q_OUT,
+        K_OUT,
+        V_OUT,
+        G_OUT,
+        Q_RSTD,
+        K_RSTD,
+        stride_qb,
+        stride_ql,
+        stride_ob,
+        stride_oh,
+        stride_ol,
+        stride_gb,
+        stride_gl,
+        B,
+        L,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        BLOCK_HALF: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        EPS: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_l = tl.program_id(1)
+        b = pid_bh // H
+        h = pid_bh % H
+        D = H * HEAD_DIM
+        h_off = h * HEAD_DIM
+
+        offs_l = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
+        mask_l = offs_l < L
+        offs_h = tl.arange(0, BLOCK_HALF)
+        mask_h = offs_h < HALF_DIM
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < HEAD_DIM
+        mask_lh = mask_l[:, None] & mask_h[None, :]
+        mask_ld = mask_l[:, None] & mask_d[None, :]
+
+        qw1 = tl.load(QW + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+        qw2 = tl.load(QW + HALF_DIM + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+        kw1 = tl.load(KW + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+        kw2 = tl.load(KW + HALF_DIM + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+
+        cs_ptrs = offs_l[:, None] * HALF_DIM + offs_h[None, :]
+        cos = tl.load(COS + cs_ptrs, mask=mask_lh, other=1.0).to(tl.float32)
+        sin = tl.load(SIN + cs_ptrs, mask=mask_lh, other=0.0).to(tl.float32)
+
+        in_row = QKVG + b * stride_qb + offs_l[:, None] * stride_ql + h_off
+        out_off = b * stride_ob + h * stride_oh + offs_l[:, None] * stride_ol
+
+        q1 = tl.load(in_row + offs_h[None, :], mask=mask_lh, other=0.0).to(tl.float32)
+        q2 = tl.load(in_row + HALF_DIM + offs_h[None, :], mask=mask_lh, other=0.0).to(
+            tl.float32
+        )
+        q_rstd = tl.math.rsqrt(
+            (tl.sum(q1 * q1 + q2 * q2, axis=1) * (1.0 / HEAD_DIM)) + EPS
+        )
+        q1n = q1 * q_rstd[:, None] * qw1
+        q2n = q2 * q_rstd[:, None] * qw2
+        tl.store(
+            Q_OUT + out_off + offs_h[None, :],
+            (q1n * cos - q2n * sin).to(Q_OUT.dtype.element_ty),
+            mask=mask_lh,
+        )
+        tl.store(
+            Q_OUT + out_off + HALF_DIM + offs_h[None, :],
+            (q2n * cos + q1n * sin).to(Q_OUT.dtype.element_ty),
+            mask=mask_lh,
+        )
+        tl.store(Q_RSTD + pid_bh * L + offs_l, q_rstd, mask=mask_l)
+
+        k_row = in_row + D
+        k1 = tl.load(k_row + offs_h[None, :], mask=mask_lh, other=0.0).to(tl.float32)
+        k2 = tl.load(k_row + HALF_DIM + offs_h[None, :], mask=mask_lh, other=0.0).to(
+            tl.float32
+        )
+        k_rstd = tl.math.rsqrt(
+            (tl.sum(k1 * k1 + k2 * k2, axis=1) * (1.0 / HEAD_DIM)) + EPS
+        )
+        k1n = k1 * k_rstd[:, None] * kw1
+        k2n = k2 * k_rstd[:, None] * kw2
+        tl.store(
+            K_OUT + out_off + offs_h[None, :],
+            (k1n * cos - k2n * sin).to(K_OUT.dtype.element_ty),
+            mask=mask_lh,
+        )
+        tl.store(
+            K_OUT + out_off + HALF_DIM + offs_h[None, :],
+            (k2n * cos + k1n * sin).to(K_OUT.dtype.element_ty),
+            mask=mask_lh,
+        )
+        tl.store(K_RSTD + pid_bh * L + offs_l, k_rstd, mask=mask_l)
+
+        v = tl.load(in_row + 2 * D + offs_d[None, :], mask=mask_ld, other=0.0)
+        tl.store(V_OUT + out_off + offs_d[None, :], v, mask=mask_ld)
+
+        g = tl.load(in_row + 3 * D + offs_d[None, :], mask=mask_ld, other=0.0)
+        tl.store(
+            G_OUT + b * stride_gb + offs_l[:, None] * stride_gl + h_off + offs_d[None, :],
+            g,
+            mask=mask_ld,
+        )
+
+    @triton.jit
+    def _triton_qkvg_prep_bwd_kernel(
+        QKVG,
+        QW,
+        KW,
+        COS,
+        SIN,
+        Q_RSTD,
+        K_RSTD,
+        DQ,
+        DK,
+        DV,
+        DG,
+        D_QKVG,
+        DQW_PART,
+        DKW_PART,
+        stride_qb,
+        stride_ql,
+        stride_ob,
+        stride_oh,
+        stride_ol,
+        stride_gb,
+        stride_gl,
+        B,
+        L,
+        NUM_PROGS: tl.constexpr,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+        BLOCK_HALF: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        num_l = tl.cdiv(L, BLOCK_L)
+        total = B * H * num_l
+        D = H * HEAD_DIM
+
+        offs_h = tl.arange(0, BLOCK_HALF)
+        mask_h = offs_h < HALF_DIM
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < HEAD_DIM
+
+        qw1 = tl.load(QW + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+        qw2 = tl.load(QW + HALF_DIM + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+        kw1 = tl.load(KW + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+        kw2 = tl.load(KW + HALF_DIM + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+
+        dqw1_acc = tl.zeros([BLOCK_HALF], dtype=tl.float32)
+        dqw2_acc = tl.zeros([BLOCK_HALF], dtype=tl.float32)
+        dkw1_acc = tl.zeros([BLOCK_HALF], dtype=tl.float32)
+        dkw2_acc = tl.zeros([BLOCK_HALF], dtype=tl.float32)
+
+        for task in range(pid, total, NUM_PROGS):
+            pid_l = task % num_l
+            pid_bh = task // num_l
+            b = pid_bh // H
+            h = pid_bh % H
+            h_off = h * HEAD_DIM
+
+            offs_l = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
+            mask_l = offs_l < L
+            mask_lh = mask_l[:, None] & mask_h[None, :]
+            mask_ld = mask_l[:, None] & mask_d[None, :]
+
+            cs_ptrs = offs_l[:, None] * HALF_DIM + offs_h[None, :]
+            cos = tl.load(COS + cs_ptrs, mask=mask_lh, other=1.0).to(tl.float32)
+            sin = tl.load(SIN + cs_ptrs, mask=mask_lh, other=0.0).to(tl.float32)
+
+            in_off = b * stride_qb + offs_l[:, None] * stride_ql + h_off
+            bh_off = b * stride_ob + h * stride_oh + offs_l[:, None] * stride_ol
+
+            dq1_r = tl.load(DQ + bh_off + offs_h[None, :], mask=mask_lh, other=0.0).to(
+                tl.float32
+            )
+            dq2_r = tl.load(
+                DQ + bh_off + HALF_DIM + offs_h[None, :], mask=mask_lh, other=0.0
+            ).to(tl.float32)
+            dq1_w = dq1_r * cos + dq2_r * sin
+            dq2_w = dq2_r * cos - dq1_r * sin
+            q1 = tl.load(QKVG + in_off + offs_h[None, :], mask=mask_lh, other=0.0).to(
+                tl.float32
+            )
+            q2 = tl.load(
+                QKVG + in_off + HALF_DIM + offs_h[None, :], mask=mask_lh, other=0.0
+            ).to(tl.float32)
+            q_rstd = tl.load(Q_RSTD + pid_bh * L + offs_l, mask=mask_l, other=0.0)[
+                :, None
+            ]
+            q1n = q1 * q_rstd
+            q2n = q2 * q_rstd
+            dqw1_acc += tl.sum(tl.where(mask_lh, dq1_w * q1n, 0.0), axis=0)
+            dqw2_acc += tl.sum(tl.where(mask_lh, dq2_w * q2n, 0.0), axis=0)
+            dq1n = dq1_w * qw1
+            dq2n = dq2_w * qw2
+            qdot = (tl.sum(dq1n * q1n + dq2n * q2n, axis=1) * (1.0 / HEAD_DIM))[:, None]
+            tl.store(
+                D_QKVG + in_off + offs_h[None, :],
+                ((dq1n - q1n * qdot) * q_rstd).to(D_QKVG.dtype.element_ty),
+                mask=mask_lh,
+            )
+            tl.store(
+                D_QKVG + in_off + HALF_DIM + offs_h[None, :],
+                ((dq2n - q2n * qdot) * q_rstd).to(D_QKVG.dtype.element_ty),
+                mask=mask_lh,
+            )
+
+            dk1_r = tl.load(DK + bh_off + offs_h[None, :], mask=mask_lh, other=0.0).to(
+                tl.float32
+            )
+            dk2_r = tl.load(
+                DK + bh_off + HALF_DIM + offs_h[None, :], mask=mask_lh, other=0.0
+            ).to(tl.float32)
+            dk1_w = dk1_r * cos + dk2_r * sin
+            dk2_w = dk2_r * cos - dk1_r * sin
+            k1 = tl.load(
+                QKVG + in_off + D + offs_h[None, :], mask=mask_lh, other=0.0
+            ).to(tl.float32)
+            k2 = tl.load(
+                QKVG + in_off + D + HALF_DIM + offs_h[None, :], mask=mask_lh, other=0.0
+            ).to(tl.float32)
+            k_rstd = tl.load(K_RSTD + pid_bh * L + offs_l, mask=mask_l, other=0.0)[
+                :, None
+            ]
+            k1n = k1 * k_rstd
+            k2n = k2 * k_rstd
+            dkw1_acc += tl.sum(tl.where(mask_lh, dk1_w * k1n, 0.0), axis=0)
+            dkw2_acc += tl.sum(tl.where(mask_lh, dk2_w * k2n, 0.0), axis=0)
+            dk1n = dk1_w * kw1
+            dk2n = dk2_w * kw2
+            kdot = (tl.sum(dk1n * k1n + dk2n * k2n, axis=1) * (1.0 / HEAD_DIM))[:, None]
+            tl.store(
+                D_QKVG + in_off + D + offs_h[None, :],
+                ((dk1n - k1n * kdot) * k_rstd).to(D_QKVG.dtype.element_ty),
+                mask=mask_lh,
+            )
+            tl.store(
+                D_QKVG + in_off + D + HALF_DIM + offs_h[None, :],
+                ((dk2n - k2n * kdot) * k_rstd).to(D_QKVG.dtype.element_ty),
+                mask=mask_lh,
+            )
+
+            dv = tl.load(DV + bh_off + offs_d[None, :], mask=mask_ld, other=0.0)
+            tl.store(D_QKVG + in_off + 2 * D + offs_d[None, :], dv, mask=mask_ld)
+            dg = tl.load(
+                DG + b * stride_gb + offs_l[:, None] * stride_gl + h_off + offs_d[None, :],
+                mask=mask_ld,
+                other=0.0,
+            )
+            tl.store(D_QKVG + in_off + 3 * D + offs_d[None, :], dg, mask=mask_ld)
+
+        tl.store(DQW_PART + pid * HEAD_DIM + offs_h, dqw1_acc, mask=mask_h)
+        tl.store(DQW_PART + pid * HEAD_DIM + HALF_DIM + offs_h, dqw2_acc, mask=mask_h)
+        tl.store(DKW_PART + pid * HEAD_DIM + offs_h, dkw1_acc, mask=mask_h)
+        tl.store(DKW_PART + pid * HEAD_DIM + HALF_DIM + offs_h, dkw2_acc, mask=mask_h)
+
+    class _TritonQKVGPrepFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            qkvg: torch.Tensor,
+            qw: torch.Tensor,
+            kw: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            num_heads: int,
+            eps: float,
+            out_dtype: torch.dtype,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            qkvg_c = qkvg.contiguous()
+            b, l, four_d = qkvg_c.shape
+            dim = four_d // 4
+            head_dim = dim // num_heads
+            half_dim = head_dim // 2
+            block_half = triton.next_power_of_2(half_dim)
+            block_d = triton.next_power_of_2(head_dim)
+            block_l = 32
+            q_out = torch.empty(
+                (b, num_heads, l, head_dim), device=qkvg.device, dtype=out_dtype
+            )
+            k_out = torch.empty_like(q_out)
+            v_out = torch.empty_like(q_out)
+            g_out = torch.empty((b, l, dim), device=qkvg.device, dtype=qkvg_c.dtype)
+            q_rstd = torch.empty(
+                (b, num_heads, l), device=qkvg.device, dtype=torch.float32
+            )
+            k_rstd = torch.empty_like(q_rstd)
+            grid = (b * num_heads, triton.cdiv(l, block_l))
+            _triton_qkvg_prep_fwd_kernel[grid](
+                qkvg_c,
+                qw,
+                kw,
+                cos,
+                sin,
+                q_out,
+                k_out,
+                v_out,
+                g_out,
+                q_rstd,
+                k_rstd,
+                qkvg_c.stride(0),
+                qkvg_c.stride(1),
+                q_out.stride(0),
+                q_out.stride(1),
+                q_out.stride(2),
+                g_out.stride(0),
+                g_out.stride(1),
+                b,
+                l,
+                H=num_heads,
+                HEAD_DIM=head_dim,
+                HALF_DIM=half_dim,
+                BLOCK_HALF=block_half,
+                BLOCK_D=block_d,
+                BLOCK_L=block_l,
+                EPS=eps,
+                num_warps=2 if block_d <= 32 else 4,
+            )
+            ctx.save_for_backward(qkvg_c, qw, kw, cos, sin, q_rstd, k_rstd)
+            ctx.meta = (b, l, num_heads, head_dim, half_dim, block_half, block_d, block_l)
+            return q_out, k_out, v_out, g_out
+
+        @staticmethod
+        def backward(ctx, dq, dk, dv, dg):
+            qkvg_c, qw, kw, cos, sin, q_rstd, k_rstd = ctx.saved_tensors
+            b, l, num_heads, head_dim, half_dim, block_half, block_d, block_l = ctx.meta
+            dq_c = dq.contiguous()
+            dk_c = dk.contiguous()
+            dv_c = dv.contiguous()
+            dg_c = dg.contiguous()
+            dqkvg = torch.empty_like(qkvg_c)
+            num_l = triton.cdiv(l, block_l)
+            num_progs = min(b * num_heads * num_l, 256)
+            dqw_part = torch.empty(
+                (num_progs, head_dim), device=qkvg_c.device, dtype=torch.float32
+            )
+            dkw_part = torch.empty_like(dqw_part)
+            _triton_qkvg_prep_bwd_kernel[(num_progs,)](
+                qkvg_c,
+                qw,
+                kw,
+                cos,
+                sin,
+                q_rstd,
+                k_rstd,
+                dq_c,
+                dk_c,
+                dv_c,
+                dg_c,
+                dqkvg,
+                dqw_part,
+                dkw_part,
+                qkvg_c.stride(0),
+                qkvg_c.stride(1),
+                dq_c.stride(0),
+                dq_c.stride(1),
+                dq_c.stride(2),
+                dg_c.stride(0),
+                dg_c.stride(1),
+                b,
+                l,
+                NUM_PROGS=num_progs,
+                H=num_heads,
+                HEAD_DIM=head_dim,
+                HALF_DIM=half_dim,
+                BLOCK_HALF=block_half,
+                BLOCK_D=block_d,
+                BLOCK_L=block_l,
+                num_warps=4,
+            )
+            dqw = dqw_part.sum(dim=0).to(dtype=qw.dtype)
+            dkw = dkw_part.sum(dim=0).to(dtype=kw.dtype)
+            return dqkvg, dqw, dkw, None, None, None, None, None
+
+    @triton.jit
+    def _triton_attn_transpose_gate_fwd_kernel(
+        ATTN,
+        GATE,
+        OUT,
+        stride_ab,
+        stride_ah,
+        stride_al,
+        stride_gb,
+        stride_gl,
+        B,
+        L,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_l = tl.program_id(1)
+        b = pid_bh // H
+        h = pid_bh % H
+        h_off = h * HEAD_DIM
+
+        offs_l = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
+        mask_l = offs_l < L
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < HEAD_DIM
+        mask = mask_l[:, None] & mask_d[None, :]
+
+        a = tl.load(
+            ATTN + b * stride_ab + h * stride_ah + offs_l[:, None] * stride_al + offs_d[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        g_off = b * stride_gb + offs_l[:, None] * stride_gl + h_off + offs_d[None, :]
+        g = tl.load(GATE + g_off, mask=mask, other=0.0).to(tl.float32)
+        out = (a * tl.sigmoid(g)).to(OUT.dtype.element_ty)
+        tl.store(OUT + g_off, out, mask=mask)
+
+    @triton.jit
+    def _triton_attn_transpose_gate_bwd_kernel(
+        D_OUT,
+        ATTN,
+        GATE,
+        D_ATTN,
+        D_GATE,
+        stride_ab,
+        stride_ah,
+        stride_al,
+        stride_gb,
+        stride_gl,
+        B,
+        L,
+        H: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_l = tl.program_id(1)
+        b = pid_bh // H
+        h = pid_bh % H
+        h_off = h * HEAD_DIM
+
+        offs_l = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
+        mask_l = offs_l < L
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < HEAD_DIM
+        mask = mask_l[:, None] & mask_d[None, :]
+
+        a_off = b * stride_ab + h * stride_ah + offs_l[:, None] * stride_al + offs_d[None, :]
+        g_off = b * stride_gb + offs_l[:, None] * stride_gl + h_off + offs_d[None, :]
+        do = tl.load(D_OUT + g_off, mask=mask, other=0.0).to(tl.float32)
+        a = tl.load(ATTN + a_off, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(GATE + g_off, mask=mask, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(g)
+        da = (do * sig).to(D_ATTN.dtype.element_ty)
+        dg = (do * a * sig * (1.0 - sig)).to(D_GATE.dtype.element_ty)
+        tl.store(D_ATTN + a_off, da, mask=mask)
+        tl.store(D_GATE + g_off, dg, mask=mask)
+
+    class _TritonAttnTransposeGateFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, attn: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+            attn_c = attn.contiguous()
+            gate_c = gate.contiguous()
+            b, h, l, head_dim = attn_c.shape
+            block_d = triton.next_power_of_2(head_dim)
+            block_l = 32
+            out = torch.empty_like(gate_c)
+            grid = (b * h, triton.cdiv(l, block_l))
+            _triton_attn_transpose_gate_fwd_kernel[grid](
+                attn_c,
+                gate_c,
+                out,
+                attn_c.stride(0),
+                attn_c.stride(1),
+                attn_c.stride(2),
+                gate_c.stride(0),
+                gate_c.stride(1),
+                b,
+                l,
+                H=h,
+                HEAD_DIM=head_dim,
+                BLOCK_D=block_d,
+                BLOCK_L=block_l,
+                num_warps=2 if block_d <= 32 else 4,
+            )
+            ctx.save_for_backward(attn_c, gate_c)
+            ctx.meta = (b, h, l, head_dim, block_d, block_l)
+            return out
+
+        @staticmethod
+        def backward(ctx, d_out: torch.Tensor):
+            attn_c, gate_c = ctx.saved_tensors
+            b, h, l, head_dim, block_d, block_l = ctx.meta
+            d_out_c = d_out.contiguous()
+            d_attn = torch.empty_like(attn_c)
+            d_gate = torch.empty_like(gate_c)
+            grid = (b * h, triton.cdiv(l, block_l))
+            _triton_attn_transpose_gate_bwd_kernel[grid](
+                d_out_c,
+                attn_c,
+                gate_c,
+                d_attn,
+                d_gate,
+                attn_c.stride(0),
+                attn_c.stride(1),
+                attn_c.stride(2),
+                gate_c.stride(0),
+                gate_c.stride(1),
+                b,
+                l,
+                H=h,
+                HEAD_DIM=head_dim,
+                BLOCK_D=block_d,
+                BLOCK_L=block_l,
+                num_warps=2 if block_d <= 32 else 4,
+            )
+            return d_attn, d_gate
+
+    # -------------------------------------------------------------------------
+    # 3. Fused SwiGLU & Exact-erf GEGLU (chunked [..., 2*H] -> [..., H])
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_gated_act_fwd_kernel(
+        X_PTR,
+        Y_PTR,
+        N,
+        H: tl.constexpr,
+        IS_GELU: tl.constexpr,
+        BM: tl.constexpr,
+        BH: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs_m = pid_m * BM + tl.arange(0, BM)
+        offs_h = pid_h * BH + tl.arange(0, BH)
+        mask = (offs_m[:, None] < N) & (offs_h[None, :] < H)
+        base = offs_m[:, None] * (2 * H) + offs_h[None, :]
+
+        g = tl.load(X_PTR + base, mask=mask, other=0.0).to(tl.float32)
+        v = tl.load(X_PTR + base + H, mask=mask, other=0.0).to(tl.float32)
+        if IS_GELU:
+            act = g * (0.5 * (1.0 + tl.math.erf(g * 0.7071067811865475244)))
+        else:
+            act = g * tl.sigmoid(g)
+        out = (act * v).to(Y_PTR.dtype.element_ty)
+        tl.store(Y_PTR + offs_m[:, None] * H + offs_h[None, :], out, mask=mask)
+
+    @triton.jit
+    def _triton_gated_act_bwd_kernel(
+        X_PTR,
+        DY_PTR,
+        DX_PTR,
+        N,
+        H: tl.constexpr,
+        IS_GELU: tl.constexpr,
+        BM: tl.constexpr,
+        BH: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs_m = pid_m * BM + tl.arange(0, BM)
+        offs_h = pid_h * BH + tl.arange(0, BH)
+        mask = (offs_m[:, None] < N) & (offs_h[None, :] < H)
+        base = offs_m[:, None] * (2 * H) + offs_h[None, :]
+
+        g = tl.load(X_PTR + base, mask=mask, other=0.0).to(tl.float32)
+        v = tl.load(X_PTR + base + H, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(DY_PTR + offs_m[:, None] * H + offs_h[None, :], mask=mask, other=0.0).to(
+            tl.float32
+        )
+
+        if IS_GELU:
+            cdf = 0.5 * (1.0 + tl.math.erf(g * 0.7071067811865475244))
+            pdf = 0.39894228040143267794 * tl.math.exp(-0.5 * g * g)
+            d_v = dy * (g * cdf)
+            d_g = dy * v * (cdf + g * pdf)
+        else:
+            sig = tl.sigmoid(g)
+            silu = g * sig
+            d_v = dy * silu
+            d_g = dy * v * sig * (1.0 + g * (1.0 - sig))
+
+        tl.store(DX_PTR + base, d_g.to(DX_PTR.dtype.element_ty), mask=mask)
+        tl.store(DX_PTR + base + H, d_v.to(DX_PTR.dtype.element_ty), mask=mask)
+
+    class _TritonGatedActFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x: torch.Tensor, is_gelu: bool) -> torch.Tensor:
+            x_c = x.contiguous()
+            h = x_c.shape[-1] // 2
+            n = x_c.numel() // (2 * h)
+            y = torch.empty((*x_c.shape[:-1], h), device=x.device, dtype=x_c.dtype)
+            bm = 8
+            bh = min(128, triton.next_power_of_2(h))
+            grid = (triton.cdiv(n, bm), triton.cdiv(h, bh))
+            _triton_gated_act_fwd_kernel[grid](
+                x_c, y, n, H=h, IS_GELU=is_gelu, BM=bm, BH=bh, num_warps=4
+            )
+            ctx.save_for_backward(x_c)
+            ctx.meta = (n, h, is_gelu)
+            return y
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            (x_c,) = ctx.saved_tensors
+            n, h, is_gelu = ctx.meta
+            dy_c = dy.contiguous()
+            dx = torch.empty_like(x_c)
+            if h <= 1024:
+                bm = 1
+                bh = triton.next_power_of_2(h)
+            else:
+                bm = 4
+                bh = 256
+            grid = (triton.cdiv(n, bm), triton.cdiv(h, bh))
+            _triton_gated_act_bwd_kernel[grid](
+                x_c, dy_c, dx, n, H=h, IS_GELU=is_gelu, BM=bm, BH=bh, num_warps=4
+            )
+            return dx, None
+
+    # -------------------------------------------------------------------------
+    # 4. Fused Mixed-Dtype Residual Add, Fused FFN-Residual+DropPath, &
+    #    Fused DropPath Residual Merge (native strided read/write, zero copy)
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_scaled_add_fwd_kernel(
+        X_PTR,
+        DELTA_PTR,
+        Y_PTR,
+        KEEP_PTR,
+        KEEP_SCALAR,
+        stride_xb,
+        stride_xl,
+        L_X,
+        ROWS_PER_BATCH,
+        D,
+        KEEP_MODE: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        bx = row // L_X
+        lx = row % L_X
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+
+        x = tl.load(X_PTR + bx * stride_xb + lx * stride_xl + offs, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        dl = tl.load(DELTA_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        if KEEP_MODE == 0:
+            y = x + dl
+        elif KEEP_MODE == 1:
+            y = x + dl * KEEP_SCALAR
+        else:
+            b_idx = row // ROWS_PER_BATCH
+            keep = tl.load(KEEP_PTR + b_idx).to(tl.float32)
+            y = x + dl * keep
+        tl.store(Y_PTR + row * D + offs, y.to(Y_PTR.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _triton_scale_cast_bwd_kernel(
+        DY_PTR,
+        DDELTA_PTR,
+        KEEP_PTR,
+        KEEP_SCALAR,
+        stride_yb,
+        stride_yl,
+        L_Y,
+        ROWS_PER_BATCH,
+        D,
+        KEEP_MODE: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        by = row // L_Y
+        ly = row % L_Y
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+
+        dy = tl.load(
+            DY_PTR + by * stride_yb + ly * stride_yl + offs, mask=mask, other=0.0
+        ).to(tl.float32)
+        if KEEP_MODE == 0:
+            out = dy
+        elif KEEP_MODE == 1:
+            out = dy * KEEP_SCALAR
+        else:
+            b_idx = row // ROWS_PER_BATCH
+            keep = tl.load(KEEP_PTR + b_idx).to(tl.float32)
+            out = dy * keep
+        tl.store(
+            DDELTA_PTR + row * D + offs, out.to(DDELTA_PTR.dtype.element_ty), mask=mask
+        )
+
+    class _TritonScaledAddFn(torch.autograd.Function):
+        """Fused `x + delta * keep` for linear-chain residual blocks.
+        Saves zero tensors when `keep` is None or scalar float (preserving
+        `checkpoint(use_reentrant=False)` early-exit), and in backward passes
+        `dx = dy` with zero copy while computing `d_delta` in one strided kernel.
+        """
+
+        @staticmethod
+        def forward(
+            ctx,
+            x: torch.Tensor,
+            delta: torch.Tensor,
+            keep: torch.Tensor | float | None,
+        ) -> torch.Tensor:
+            x_ref, bx, lx, stride_xb, stride_xl = _flatten_row_strides(x)
+            dl_c = delta.contiguous()
+            d = x.shape[-1]
+            n = bx * lx
+            y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+            if keep is None:
+                keep_mode = 0
+                keep_t = dl_c
+                keep_s = 1.0
+                rows_per_batch = n
+            elif isinstance(keep, torch.Tensor):
+                keep_mode = 2
+                keep_t = keep.reshape(-1).contiguous()
+                keep_s = 1.0
+                rows_per_batch = n // keep_t.shape[0]
+            else:
+                keep_mode = 1
+                keep_t = dl_c
+                keep_s = float(keep)
+                rows_per_batch = n
+            block_d = triton.next_power_of_2(d)
+            num_warps = 2 if block_d <= 256 else (4 if block_d <= 1024 else 8)
+            _triton_scaled_add_fwd_kernel[(n,)](
+                x_ref,
+                dl_c,
+                y,
+                keep_t,
+                keep_s,
+                stride_xb,
+                stride_xl,
+                lx,
+                rows_per_batch,
+                d,
+                KEEP_MODE=keep_mode,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            if keep_mode == 2:
+                ctx.save_for_backward(keep_t)
+            ctx.meta = (
+                x.shape,
+                delta.dtype,
+                n,
+                d,
+                rows_per_batch,
+                keep_mode,
+                keep_s,
+                block_d,
+                num_warps,
+            )
+            return y
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            (
+                shape,
+                dl_dtype,
+                n,
+                d,
+                rows_per_batch,
+                keep_mode,
+                keep_s,
+                block_d,
+                num_warps,
+            ) = ctx.meta
+            if keep_mode == 0 and dy.dtype == dl_dtype and dy.is_contiguous():
+                return dy, dy, None
+            keep_t = ctx.saved_tensors[0] if keep_mode == 2 else dy
+            dy_ref, _by, ly, stride_yb, stride_yl = _flatten_row_strides(dy)
+            d_delta = torch.empty(shape, device=dy.device, dtype=dl_dtype)
+            _triton_scale_cast_bwd_kernel[(n,)](
+                dy_ref,
+                d_delta,
+                keep_t,
+                keep_s,
+                stride_yb,
+                stride_yl,
+                ly,
+                rows_per_batch,
+                d,
+                KEEP_MODE=keep_mode,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            return dy, d_delta, None
+
+    @triton.jit
+    def _triton_mixed_add_fwd_kernel(
+        X_PTR,
+        DELTA_PTR,
+        OUT_PTR,
+        stride_xb,
+        stride_xl,
+        L_X,
+        D,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        b = row // L_X
+        l = row % L_X
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(X_PTR + b * stride_xb + l * stride_xl + offs, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        d = tl.load(DELTA_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(OUT_PTR + row * D + offs, (x + d).to(OUT_PTR.dtype.element_ty), mask=mask)
+
+    class _TritonMixedAddFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+            x_ref, b_k, l_k, stride_b, stride_l = _flatten_row_strides(x)
+            delta_c = delta.contiguous()
+            d = x.shape[-1]
+            n = b_k * l_k
+            out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+            block_d = triton.next_power_of_2(d)
+            num_warps = 2 if block_d <= 256 else 4
+            _triton_mixed_add_fwd_kernel[(n,)](
+                x_ref,
+                delta_c,
+                out,
+                stride_b,
+                stride_l,
+                l_k,
+                d,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            ctx.delta_dtype = delta.dtype
+            return out
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            d_delta = dy if dy.dtype == ctx.delta_dtype else dy.to(dtype=ctx.delta_dtype)
+            return dy, d_delta
+
+    @triton.jit
+    def _triton_drop_path_fwd_kernel(
+        H_PTR,
+        OUT_PTR,
+        Y_PTR,
+        KEEP_PTR,
+        KEEP_SCALAR,
+        B,
+        F_LEN,
+        N_BANDS,
+        D,
+        PERMUTE_OUT: tl.constexpr,
+        IS_TENSOR_KEEP: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        n = row % N_BANDS
+        bf = row // N_BANDS
+        f = bf % F_LEN
+        b = bf // F_LEN
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+
+        h = tl.load(H_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        if PERMUTE_OUT:
+            out_row = (b * N_BANDS + n) * F_LEN + f
+        else:
+            out_row = row
+        o = tl.load(OUT_PTR + out_row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        keep = (
+            tl.load(KEEP_PTR + b).to(tl.float32) if IS_TENSOR_KEEP else KEEP_SCALAR
+        )
+        y = h + (o - h) * keep
+        tl.store(Y_PTR + row * D + offs, y.to(Y_PTR.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _triton_drop_path_bwd_kernel(
+        DY_PTR,
+        DH_PTR,
+        DOUT_PTR,
+        KEEP_PTR,
+        KEEP_SCALAR,
+        B,
+        F_LEN,
+        N_BANDS,
+        D,
+        PERMUTE_OUT: tl.constexpr,
+        IS_TENSOR_KEEP: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        n = row % N_BANDS
+        bf = row // N_BANDS
+        f = bf % F_LEN
+        b = bf // F_LEN
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+
+        dy = tl.load(DY_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        keep = (
+            tl.load(KEEP_PTR + b).to(tl.float32) if IS_TENSOR_KEEP else KEEP_SCALAR
+        )
+        dh = dy * (1.0 - keep)
+        do = dy * keep
+        tl.store(DH_PTR + row * D + offs, dh.to(DH_PTR.dtype.element_ty), mask=mask)
+        if PERMUTE_OUT:
+            out_row = (b * N_BANDS + n) * F_LEN + f
+        else:
+            out_row = row
+        tl.store(
+            DOUT_PTR + out_row * D + offs, do.to(DOUT_PTR.dtype.element_ty), mask=mask
+        )
+
+    class _TritonDropPathMergeFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            h: torch.Tensor,
+            out: torch.Tensor,
+            keep: torch.Tensor | float,
+            permute_out: bool,
+        ) -> torch.Tensor:
+            h_c = h.contiguous()
+            out_c = out.contiguous()
+            b, f_len, n_bands, d = h_c.shape
+            n_rows = b * f_len * n_bands
+            y = torch.empty_like(h_c)
+            is_tensor = isinstance(keep, torch.Tensor)
+            keep_t = (
+                keep.reshape(b).contiguous()
+                if is_tensor
+                else torch.empty(1, device=h.device, dtype=torch.float32)
+            )
+            keep_s = 0.0 if is_tensor else float(keep)
+            block_d = triton.next_power_of_2(d)
+            num_warps = 2 if block_d <= 256 else 4
+            _triton_drop_path_fwd_kernel[(n_rows,)](
+                h_c,
+                out_c,
+                y,
+                keep_t,
+                keep_s,
+                b,
+                f_len,
+                n_bands,
+                d,
+                PERMUTE_OUT=permute_out,
+                IS_TENSOR_KEEP=is_tensor,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            ctx.save_for_backward(keep_t)
+            ctx.meta = (
+                out_c.shape,
+                h_c.dtype,
+                out_c.dtype,
+                b,
+                f_len,
+                n_bands,
+                d,
+                permute_out,
+                is_tensor,
+                keep_s,
+                block_d,
+                num_warps,
+            )
+            return y
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            (keep_t,) = ctx.saved_tensors
+            (
+                out_shape,
+                h_dtype,
+                out_dtype,
+                b,
+                f_len,
+                n_bands,
+                d,
+                permute_out,
+                is_tensor,
+                keep_s,
+                block_d,
+                num_warps,
+            ) = ctx.meta
+            dy_c = dy.contiguous()
+            n_rows = b * f_len * n_bands
+            dh = torch.empty((b, f_len, n_bands, d), device=dy.device, dtype=h_dtype)
+            d_out = torch.empty(out_shape, device=dy.device, dtype=out_dtype)
+            _triton_drop_path_bwd_kernel[(n_rows,)](
+                dy_c,
+                dh,
+                d_out,
+                keep_t,
+                keep_s,
+                b,
+                f_len,
+                n_bands,
+                d,
+                PERMUTE_OUT=permute_out,
+                IS_TENSOR_KEEP=is_tensor,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            return dh, d_out, None, None
+
+    # -------------------------------------------------------------------------
+    # 5. Fused Channel-Last Depthwise Conv1d (K=3/5/7, native strided input,
+    #    optional frame_mask, optional SiLU, optional unmasked residual add)
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_dwconv1d_cl_fwd_kernel(
+        X_PTR,
+        W_PTR,
+        B_PTR,
+        MASK_PTR,
+        Y_PTR,
+        PRE_PTR,
+        stride_xb,
+        stride_xl,
+        stride_mb,
+        stride_ml,
+        B,
+        L,
+        D,
+        K: tl.constexpr,
+        PAD: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        APPLY_SILU: tl.constexpr,
+        RESIDUAL: tl.constexpr,
+        SAVE_PRE: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_l = tl.program_id(1)
+        pid_d = tl.program_id(2)
+
+        offs_l = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
+        mask_l = offs_l < L
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        mask_ld = mask_l[:, None] & mask_d[None, :]
+
+        acc = tl.broadcast_to(
+            tl.load(B_PTR + offs_d, mask=mask_d, other=0.0).to(tl.float32)[None, :],
+            [BLOCK_L, BLOCK_D],
+        )
+        base_x = X_PTR + pid_b * stride_xb
+        for k in tl.static_range(K):
+            pos = offs_l + (k - PAD)
+            in_bounds = (pos >= 0) & (pos < L)
+            xv = tl.load(
+                base_x + pos[:, None] * stride_xl + offs_d[None, :],
+                mask=in_bounds[:, None] & mask_d[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if HAS_MASK:
+                mv = tl.load(
+                    MASK_PTR + pid_b * stride_mb + pos * stride_ml,
+                    mask=in_bounds,
+                    other=0.0,
+                ).to(tl.float32)
+                xv = xv * mv[:, None]
+            wk = tl.load(W_PTR + offs_d * K + k, mask=mask_d, other=0.0).to(tl.float32)
+            acc += xv * wk[None, :]
+
+        out_off = (pid_b * L + offs_l[:, None]) * D + offs_d[None, :]
+        if SAVE_PRE:
+            tl.store(PRE_PTR + out_off, acc, mask=mask_ld)
+        if APPLY_SILU:
+            acc = acc * tl.sigmoid(acc)
+        if RESIDUAL:
+            x0 = tl.load(
+                base_x + offs_l[:, None] * stride_xl + offs_d[None, :],
+                mask=mask_ld,
+                other=0.0,
+            ).to(tl.float32)
+            acc = acc + x0
+        tl.store(Y_PTR + out_off, acc.to(Y_PTR.dtype.element_ty), mask=mask_ld)
+
+    @triton.jit
+    def _triton_dwconv1d_cl_bwd_kernel(
+        X_PTR,
+        W_PTR,
+        MASK_PTR,
+        PRE_PTR,
+        DY_PTR,
+        DX_PTR,
+        DW_PART_PTR,
+        DB_PART_PTR,
+        stride_xb,
+        stride_xl,
+        stride_mb,
+        stride_ml,
+        B,
+        L,
+        D,
+        K: tl.constexpr,
+        PAD: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        APPLY_SILU: tl.constexpr,
+        RESIDUAL: tl.constexpr,
+        N_SLOTS: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_l = tl.program_id(1)
+        pid_d = tl.program_id(2)
+
+        offs_l = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
+        mask_l = offs_l < L
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        mask_ld = mask_l[:, None] & mask_d[None, :]
+
+        base_x = X_PTR + pid_b * stride_xb
+        out_off = (pid_b * L + offs_l[:, None]) * D + offs_d[None, :]
+        dy_cur = tl.load(DY_PTR + out_off, mask=mask_ld, other=0.0).to(tl.float32)
+        if APPLY_SILU:
+            pre_cur = tl.load(PRE_PTR + out_off, mask=mask_ld, other=0.0)
+            sig_c = tl.sigmoid(pre_cur)
+            dpre_cur = dy_cur * sig_c * (1.0 + pre_cur * (1.0 - sig_c))
+        else:
+            dpre_cur = dy_cur
+
+        # Accumulate db & dw into striped slot (zero high-contention atomics)
+        slot = (pid_b * tl.num_programs(1) + pid_l) % N_SLOTS
+        db_tile = tl.sum(tl.where(mask_ld, dpre_cur, 0.0), axis=0)
+        tl.atomic_add(DB_PART_PTR + slot * D + offs_d, db_tile, mask=mask_d)
+
+        dx_acc = tl.zeros([BLOCK_L, BLOCK_D], dtype=tl.float32)
+        for k in tl.static_range(K):
+            # dw[d, k] += sum_t dpre[t, d] * x_masked[t + k - PAD, d]
+            pos_x = offs_l + (k - PAD)
+            in_x = (pos_x >= 0) & (pos_x < L)
+            xv = tl.load(
+                base_x + pos_x[:, None] * stride_xl + offs_d[None, :],
+                mask=in_x[:, None] & mask_d[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if HAS_MASK:
+                mv_x = tl.load(
+                    MASK_PTR + pid_b * stride_mb + pos_x * stride_ml,
+                    mask=in_x,
+                    other=0.0,
+                ).to(tl.float32)
+                xv = xv * mv_x[:, None]
+            dw_k = tl.sum(tl.where(mask_ld, dpre_cur * xv, 0.0), axis=0)
+            tl.atomic_add(
+                DW_PART_PTR + (slot * K + k) * D + offs_d, dw_k, mask=mask_d
+            )
+
+            # dx_masked[u, d] += w[d, k] * dpre[u - k + PAD, d]
+            pos_y = offs_l + (PAD - k)
+            in_y = (pos_y >= 0) & (pos_y < L)
+            y_off = (pid_b * L + pos_y[:, None]) * D + offs_d[None, :]
+            dy_s = tl.load(
+                DY_PTR + y_off, mask=in_y[:, None] & mask_d[None, :], other=0.0
+            ).to(tl.float32)
+            if APPLY_SILU:
+                pre_s = tl.load(
+                    PRE_PTR + y_off, mask=in_y[:, None] & mask_d[None, :], other=0.0
+                )
+                sig_s = tl.sigmoid(pre_s)
+                dpre_s = dy_s * sig_s * (1.0 + pre_s * (1.0 - sig_s))
+            else:
+                dpre_s = dy_s
+            wk = tl.load(W_PTR + offs_d * K + k, mask=mask_d, other=0.0).to(tl.float32)
+            dx_acc += dpre_s * wk[None, :]
+
+        if HAS_MASK:
+            mv_u = tl.load(
+                MASK_PTR + pid_b * stride_mb + offs_l * stride_ml,
+                mask=mask_l,
+                other=0.0,
+            ).to(tl.float32)
+            dx_acc = dx_acc * mv_u[:, None]
+        if RESIDUAL:
+            dx_acc = dx_acc + dy_cur
+        tl.store(DX_PTR + out_off, dx_acc.to(DX_PTR.dtype.element_ty), mask=mask_ld)
+
+    class _TritonDWConv1dCLFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            bias: torch.Tensor,
+            frame_mask: torch.Tensor | None,
+            apply_silu: bool,
+            residual: bool,
+            out_dtype: torch.dtype,
+        ) -> torch.Tensor:
+            # x: [B, L, D] with stride(-1) == 1 (possibly strided along B, L!)
+            x_ref = x if x.stride(-1) == 1 else x.contiguous()
+            b, l, d = x_ref.shape
+            k = weight.shape[-1]
+            pad = k // 2
+            w_c = weight.reshape(d, k).contiguous()
+            b_c = bias.contiguous()
+            has_mask = frame_mask is not None
+            mask_c = (
+                frame_mask.to(device=x.device, dtype=torch.float32).contiguous()
+                if has_mask
+                else torch.empty(1, device=x.device, dtype=torch.float32)
+            )
+            y = torch.empty((b, l, d), device=x.device, dtype=out_dtype)
+            save_pre = apply_silu and (
+                x.requires_grad or weight.requires_grad or bias.requires_grad
+            )
+            pre = (
+                torch.empty((b, l, d), device=x.device, dtype=torch.float32)
+                if save_pre
+                else torch.empty(1, device=x.device, dtype=torch.float32)
+            )
+            block_l = 32
+            block_d = min(64, triton.next_power_of_2(d))
+            grid = (b, triton.cdiv(l, block_l), triton.cdiv(d, block_d))
+            _triton_dwconv1d_cl_fwd_kernel[grid](
+                x_ref,
+                w_c,
+                b_c,
+                mask_c,
+                y,
+                pre,
+                x_ref.stride(0),
+                x_ref.stride(1),
+                mask_c.stride(0) if has_mask else 0,
+                mask_c.stride(1) if has_mask else 0,
+                b,
+                l,
+                d,
+                K=k,
+                PAD=pad,
+                BLOCK_L=block_l,
+                BLOCK_D=block_d,
+                HAS_MASK=has_mask,
+                APPLY_SILU=apply_silu,
+                RESIDUAL=residual,
+                SAVE_PRE=save_pre,
+                num_warps=4,
+            )
+            ctx.save_for_backward(x_ref, w_c, mask_c, pre)
+            ctx.meta = (
+                x.dtype,
+                weight.shape,
+                weight.dtype,
+                bias.dtype,
+                b,
+                l,
+                d,
+                k,
+                pad,
+                block_l,
+                block_d,
+                has_mask,
+                apply_silu,
+                residual,
+            )
+            return y
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            x_ref, w_c, mask_c, pre = ctx.saved_tensors
+            (
+                x_dtype,
+                w_shape,
+                w_dtype,
+                b_dtype,
+                b,
+                l,
+                d,
+                k,
+                pad,
+                block_l,
+                block_d,
+                has_mask,
+                apply_silu,
+                residual,
+            ) = ctx.meta
+            dy_c = dy.contiguous()
+            dx = torch.empty((b, l, d), device=dy.device, dtype=x_dtype)
+            n_slots = 64
+            dw_part = torch.zeros((n_slots, k, d), device=dy.device, dtype=torch.float32)
+            db_part = torch.zeros((n_slots, d), device=dy.device, dtype=torch.float32)
+            grid = (b, triton.cdiv(l, block_l), triton.cdiv(d, block_d))
+            _triton_dwconv1d_cl_bwd_kernel[grid](
+                x_ref,
+                w_c,
+                mask_c,
+                pre,
+                dy_c,
+                dx,
+                dw_part,
+                db_part,
+                x_ref.stride(0),
+                x_ref.stride(1),
+                mask_c.stride(0) if has_mask else 0,
+                mask_c.stride(1) if has_mask else 0,
+                b,
+                l,
+                d,
+                K=k,
+                PAD=pad,
+                BLOCK_L=block_l,
+                BLOCK_D=block_d,
+                HAS_MASK=has_mask,
+                APPLY_SILU=apply_silu,
+                RESIDUAL=residual,
+                N_SLOTS=n_slots,
+                num_warps=4,
+            )
+            dw = dw_part.sum(dim=0).transpose(0, 1).reshape(w_shape).to(dtype=w_dtype)
+            db = db_part.sum(dim=0).to(dtype=b_dtype)
+            return dx, dw, db, None, None, None, None
+
+    # -------------------------------------------------------------------------
+    # 6. Fused SwiGLU + Global Response Normalization (GRN) for ConvNeXtV2
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_swiglu_grn_p1_kernel(
+        GV_PTR,
+        MASK_PTR,
+        M_DENOM_PTR,
+        S_PTR,
+        GX_PTR,
+        stride_mb,
+        stride_ml,
+        L,
+        C,
+        BLOCK_L: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile_c = tl.program_id(1)
+        offs_c = tile_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+
+        sum_sq = tl.zeros([BLOCK_C], dtype=tl.float32)
+        gv_base = GV_PTR + b * L * (2 * C)
+        s_base = S_PTR + b * L * C
+
+        for start_l in range(0, L, BLOCK_L):
+            offs_l = start_l + tl.arange(0, BLOCK_L)
+            mask_l = offs_l < L
+            mask_lc = mask_l[:, None] & mask_c[None, :]
+
+            row_gv = offs_l[:, None] * (2 * C) + offs_c[None, :]
+            g = tl.load(gv_base + row_gv, mask=mask_lc, other=0.0).to(tl.float32)
+            v = tl.load(gv_base + row_gv + C, mask=mask_lc, other=0.0).to(tl.float32)
+            s = (g * tl.sigmoid(g)) * v
+            s_cast = s.to(S_PTR.dtype.element_ty)
+            tl.store(
+                s_base + offs_l[:, None] * C + offs_c[None, :], s_cast, mask=mask_lc
+            )
+            s_f = s_cast.to(tl.float32)
+            sq = s_f * s_f
+            if HAS_MASK:
+                mv = tl.load(
+                    MASK_PTR + b * stride_mb + offs_l * stride_ml,
+                    mask=mask_l,
+                    other=0.0,
+                ).to(tl.float32)
+                sq = sq * mv[:, None]
+            sum_sq += tl.sum(tl.where(mask_lc, sq, 0.0), axis=0)
+
+        denom = tl.load(M_DENOM_PTR + b) if HAS_MASK else tl.full([], L, tl.float32)
+        gx = tl.math.sqrt(sum_sq / denom + 1e-6)
+        tl.store(GX_PTR + b * C + offs_c, gx, mask=mask_c)
+
+    @triton.jit
+    def _triton_swiglu_grn_p2_kernel(
+        S_PTR,
+        NX_PTR,
+        GAMMA_PTR,
+        BETA_PTR,
+        Y_PTR,
+        L,
+        C,
+        BLOCK_L: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile_l = tl.program_id(1)
+        tile_c = tl.program_id(2)
+        offs_l = tile_l * BLOCK_L + tl.arange(0, BLOCK_L)
+        mask_l = offs_l < L
+        offs_c = tile_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+        mask_lc = mask_l[:, None] & mask_c[None, :]
+
+        nx = tl.load(NX_PTR + b * C + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+        gamma = tl.load(GAMMA_PTR + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+        beta = tl.load(BETA_PTR + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+        scale = 1.0 + gamma * nx
+
+        off = (b * L + offs_l[:, None]) * C + offs_c[None, :]
+        s = tl.load(S_PTR + off, mask=mask_lc, other=0.0).to(tl.float32)
+        y = s * scale[None, :] + beta[None, :]
+        tl.store(Y_PTR + off, y.to(Y_PTR.dtype.element_ty), mask=mask_lc)
+
+    @triton.jit
+    def _triton_swiglu_grn_bwd_p1_kernel(
+        S_PTR,
+        DY_PTR,
+        DBETA_B_PTR,
+        DOT_DYS_PTR,
+        L,
+        C,
+        BLOCK_L: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile_c = tl.program_id(1)
+        offs_c = tile_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+
+        dbeta = tl.zeros([BLOCK_C], dtype=tl.float32)
+        dot_dys = tl.zeros([BLOCK_C], dtype=tl.float32)
+        base = b * L * C
+
+        for start_l in range(0, L, BLOCK_L):
+            offs_l = start_l + tl.arange(0, BLOCK_L)
+            mask_l = offs_l < L
+            mask_lc = mask_l[:, None] & mask_c[None, :]
+            off = base + offs_l[:, None] * C + offs_c[None, :]
+            s = tl.load(S_PTR + off, mask=mask_lc, other=0.0).to(tl.float32)
+            dy = tl.load(DY_PTR + off, mask=mask_lc, other=0.0).to(tl.float32)
+            dbeta += tl.sum(tl.where(mask_lc, dy, 0.0), axis=0)
+            dot_dys += tl.sum(tl.where(mask_lc, dy * s, 0.0), axis=0)
+
+        tl.store(DBETA_B_PTR + b * C + offs_c, dbeta, mask=mask_c)
+        tl.store(DOT_DYS_PTR + b * C + offs_c, dot_dys, mask=mask_c)
+
+    @triton.jit
+    def _triton_swiglu_grn_bwd_p2_kernel(
+        GV_PTR,
+        S_PTR,
+        DY_PTR,
+        SCALE_PTR,
+        COEFF_PTR,
+        MASK_PTR,
+        DGV_PTR,
+        stride_mb,
+        stride_ml,
+        L,
+        C,
+        BLOCK_L: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile_l = tl.program_id(1)
+        tile_c = tl.program_id(2)
+        offs_l = tile_l * BLOCK_L + tl.arange(0, BLOCK_L)
+        mask_l = offs_l < L
+        offs_c = tile_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+        mask_lc = mask_l[:, None] & mask_c[None, :]
+
+        scale = tl.load(SCALE_PTR + b * C + offs_c, mask=mask_c, other=0.0)
+        coeff = tl.load(COEFF_PTR + b * C + offs_c, mask=mask_c, other=0.0)
+
+        s_off = (b * L + offs_l[:, None]) * C + offs_c[None, :]
+        dy = tl.load(DY_PTR + s_off, mask=mask_lc, other=0.0).to(tl.float32)
+        s = tl.load(S_PTR + s_off, mask=mask_lc, other=0.0).to(tl.float32)
+        ds = dy * scale[None, :]
+        if HAS_MASK:
+            mv = tl.load(
+                MASK_PTR + b * stride_mb + offs_l * stride_ml, mask=mask_l, other=0.0
+            ).to(tl.float32)
+            ds += (mv[:, None] * coeff[None, :]) * s
+        else:
+            ds += coeff[None, :] * s
+
+        gv_off = (b * L + offs_l[:, None]) * (2 * C) + offs_c[None, :]
+        g = tl.load(GV_PTR + gv_off, mask=mask_lc, other=0.0).to(tl.float32)
+        v = tl.load(GV_PTR + gv_off + C, mask=mask_lc, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(g)
+        silu = g * sig
+        d_v = ds * silu
+        d_g = ds * v * sig * (1.0 + g * (1.0 - sig))
+
+        tl.store(DGV_PTR + gv_off, d_g.to(DGV_PTR.dtype.element_ty), mask=mask_lc)
+        tl.store(DGV_PTR + gv_off + C, d_v.to(DGV_PTR.dtype.element_ty), mask=mask_lc)
+
+    class _TritonSwiGLUGRNFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            gate_val: torch.Tensor,
+            gamma: torch.Tensor,
+            beta: torch.Tensor,
+            frame_mask: torch.Tensor | None,
+        ) -> torch.Tensor:
+            gv_c = gate_val.contiguous()
+            b, l, two_c = gv_c.shape
+            c = two_c // 2
+            has_mask = frame_mask is not None
+            if has_mask:
+                mask_c = frame_mask.to(
+                    device=gv_c.device, dtype=torch.float32
+                ).contiguous()
+                m_denom = mask_c.sum(dim=1).clamp_min(1.0)
+            else:
+                mask_c = torch.empty(1, device=gv_c.device, dtype=torch.float32)
+                m_denom = torch.empty(1, device=gv_c.device, dtype=torch.float32)
+
+            s = torch.empty((b, l, c), device=gv_c.device, dtype=gv_c.dtype)
+            gx = torch.empty((b, c), device=gv_c.device, dtype=torch.float32)
+            block_l = 32
+            block_c = min(64, triton.next_power_of_2(c))
+            _triton_swiglu_grn_p1_kernel[(b, triton.cdiv(c, block_c))](
+                gv_c,
+                mask_c,
+                m_denom,
+                s,
+                gx,
+                mask_c.stride(0) if has_mask else 0,
+                mask_c.stride(1) if has_mask else 0,
+                l,
+                c,
+                BLOCK_L=block_l,
+                BLOCK_C=block_c,
+                HAS_MASK=has_mask,
+                num_warps=4,
+            )
+            gx_denom = gx.mean(dim=-1, keepdim=True) + 1e-6
+            nx = gx / gx_denom
+            y = torch.empty_like(s)
+            _triton_swiglu_grn_p2_kernel[
+                (b, triton.cdiv(l, block_l), triton.cdiv(c, block_c))
+            ](
+                s,
+                nx,
+                gamma,
+                beta,
+                y,
+                l,
+                c,
+                BLOCK_L=block_l,
+                BLOCK_C=block_c,
+                num_warps=4,
+            )
+            ctx.save_for_backward(gv_c, s, gx, nx, gx_denom, gamma, mask_c, m_denom)
+            ctx.meta = (b, l, c, block_l, block_c, has_mask, beta.dtype)
+            return y
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            gv_c, s, gx, nx, gx_denom, gamma, mask_c, m_denom = ctx.saved_tensors
+            b, l, c, block_l, block_c, has_mask, beta_dtype = ctx.meta
+            dy_c = dy.contiguous()
+            dbeta_b = torch.empty((b, c), device=dy.device, dtype=torch.float32)
+            dot_dys = torch.empty((b, c), device=dy.device, dtype=torch.float32)
+            _triton_swiglu_grn_bwd_p1_kernel[(b, triton.cdiv(c, block_c))](
+                s,
+                dy_c,
+                dbeta_b,
+                dot_dys,
+                l,
+                c,
+                BLOCK_L=block_l,
+                BLOCK_C=block_c,
+                num_warps=4,
+            )
+            d_beta = dbeta_b.sum(dim=0).to(dtype=beta_dtype)
+            d_gamma = (dot_dys * nx).sum(dim=0).to(dtype=gamma.dtype)
+
+            gamma_f = gamma.float().unsqueeze(0)
+            d_nx = gamma_f * dot_dys
+            d_gx = (d_nx - (d_nx * nx).mean(dim=-1, keepdim=True)) / gx_denom
+            denom_l = m_denom.unsqueeze(-1) if has_mask else float(l)
+            coeff = (d_gx / (denom_l * gx)).contiguous()
+            scale = (1.0 + gamma_f * nx).contiguous()
+
+            dgv = torch.empty_like(gv_c)
+            _triton_swiglu_grn_bwd_p2_kernel[
+                (b, triton.cdiv(l, block_l), triton.cdiv(c, block_c))
+            ](
+                gv_c,
+                s,
+                dy_c,
+                scale,
+                coeff,
+                mask_c,
+                dgv,
+                mask_c.stride(0) if has_mask else 0,
+                mask_c.stride(1) if has_mask else 0,
+                l,
+                c,
+                BLOCK_L=block_l,
+                BLOCK_C=block_c,
+                HAS_MASK=has_mask,
+                num_warps=4,
+            )
+            return dgv, d_gamma, d_beta, None
+
+    # -------------------------------------------------------------------------
+    # 7. Fused Orthogonal Discrepancy RMSNorm + Concat (+ Direct Autocast Cast)
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_ortho_rmsnorm_cat_fwd_kernel(
+        XS_PTR,
+        YC_PTR,
+        WS_PTR,
+        WC_PTR,
+        OUT_PTR,
+        RSTD_S_PTR,
+        RSTD_C_PTR,
+        RAW_NORM_C_PTR,
+        DOT_SC_PTR,
+        D,
+        EPS_NORM: tl.constexpr,
+        EPS_L2: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+
+        xs = tl.load(XS_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        yc = tl.load(YC_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        ws = tl.load(WS_PTR + offs, mask=mask, other=0.0).to(tl.float32)
+        wc = tl.load(WC_PTR + offs, mask=mask, other=0.0).to(tl.float32)
+
+        rstd_s = tl.math.rsqrt(tl.sum(xs * xs, axis=0) * (1.0 / D) + EPS_NORM)
+        rstd_c = tl.math.rsqrt(tl.sum(yc * yc, axis=0) * (1.0 / D) + EPS_NORM)
+        s = (xs * rstd_s) * ws
+        c = (yc * rstd_c) * wc
+
+        raw_norm_c = tl.math.sqrt(tl.sum(c * c, axis=0))
+        denom_c = tl.maximum(raw_norm_c, EPS_L2)
+        c_dir = c / denom_c
+        dot_sc = tl.sum(s * c_dir, axis=0)
+        s_ortho = s - dot_sc * c_dir
+
+        out_base = OUT_PTR + row * (2 * D)
+        tl.store(out_base + offs, s_ortho.to(OUT_PTR.dtype.element_ty), mask=mask)
+        tl.store(out_base + D + offs, c.to(OUT_PTR.dtype.element_ty), mask=mask)
+        tl.store(RSTD_S_PTR + row, rstd_s)
+        tl.store(RSTD_C_PTR + row, rstd_c)
+        tl.store(RAW_NORM_C_PTR + row, raw_norm_c)
+        tl.store(DOT_SC_PTR + row, dot_sc)
+
+    @triton.jit
+    def _triton_ortho_rmsnorm_cat_bwd_kernel(
+        XS_PTR,
+        YC_PTR,
+        WS_PTR,
+        WC_PTR,
+        RSTD_S_PTR,
+        RSTD_C_PTR,
+        RAW_NORM_C_PTR,
+        DOT_SC_PTR,
+        DOUT_PTR,
+        DXS_PTR,
+        DYC_PTR,
+        DWS_PART_PTR,
+        DWC_PART_PTR,
+        N,
+        D,
+        EPS_L2: tl.constexpr,
+        NUM_PROGS: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        ws = tl.load(WS_PTR + offs, mask=mask, other=0.0).to(tl.float32)
+        wc = tl.load(WC_PTR + offs, mask=mask, other=0.0).to(tl.float32)
+        dws_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        dwc_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for row in range(pid, N, NUM_PROGS):
+            xs = tl.load(XS_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+            yc = tl.load(YC_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+            rstd_s = tl.load(RSTD_S_PTR + row)
+            rstd_c = tl.load(RSTD_C_PTR + row)
+            raw_norm_c = tl.load(RAW_NORM_C_PTR + row)
+            dot_sc = tl.load(DOT_SC_PTR + row)
+
+            s_hat = xs * rstd_s
+            c_hat = yc * rstd_c
+            s = s_hat * ws
+            c = c_hat * wc
+
+            denom_c = tl.maximum(raw_norm_c, EPS_L2)
+            inv_denom = 1.0 / denom_c
+            c_dir = c * inv_denom
+
+            do_base = DOUT_PTR + row * (2 * D)
+            d_so = tl.load(do_base + offs, mask=mask, other=0.0).to(tl.float32)
+            d_c_cat = tl.load(do_base + D + offs, mask=mask, other=0.0).to(tl.float32)
+
+            alpha = tl.sum(d_so * c_dir, axis=0)
+            d_s = d_so - alpha * c_dir
+            d_c_dir = -(dot_sc * d_so + alpha * s)
+
+            # Backward through F.normalize(c, eps=EPS_L2)
+            dot_dc = tl.sum(d_c_dir * c_dir, axis=0)
+            d_c_from_dir = tl.where(
+                raw_norm_c > EPS_L2,
+                (d_c_dir - dot_dc * c_dir) * inv_denom,
+                d_c_dir * inv_denom,
+            )
+            d_c = d_c_cat + d_c_from_dir
+
+            # RMSNorm backwards
+            dws_acc += d_s * s_hat
+            dwc_acc += d_c * c_hat
+
+            ds_w = d_s * ws
+            dot_s = tl.sum(ds_w * s_hat, axis=0) * (1.0 / D)
+            dxs = (ds_w - s_hat * dot_s) * rstd_s
+
+            dc_w = d_c * wc
+            dot_c = tl.sum(dc_w * c_hat, axis=0) * (1.0 / D)
+            dyc = (dc_w - c_hat * dot_c) * rstd_c
+
+            tl.store(DXS_PTR + row * D + offs, dxs.to(DXS_PTR.dtype.element_ty), mask=mask)
+            tl.store(DYC_PTR + row * D + offs, dyc.to(DYC_PTR.dtype.element_ty), mask=mask)
+
+        tl.store(DWS_PART_PTR + pid * D + offs, dws_acc, mask=mask)
+        tl.store(DWC_PART_PTR + pid * D + offs, dwc_acc, mask=mask)
+
+    class _TritonOrthoRMSNormCatFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            x_skip: torch.Tensor,
+            y_coarse: torch.Tensor,
+            w_skip: torch.Tensor,
+            w_coarse: torch.Tensor,
+            eps_norm: float,
+            out_dtype: torch.dtype,
+        ) -> torch.Tensor:
+            xs_c = x_skip.contiguous()
+            yc_c = y_coarse.contiguous()
+            d = xs_c.shape[-1]
+            n = xs_c.numel() // d
+            out = torch.empty((*xs_c.shape[:-1], 2 * d), device=xs_c.device, dtype=out_dtype)
+            rstd_s = torch.empty((n,), device=xs_c.device, dtype=torch.float32)
+            rstd_c = torch.empty((n,), device=xs_c.device, dtype=torch.float32)
+            raw_norm_c = torch.empty((n,), device=xs_c.device, dtype=torch.float32)
+            dot_sc = torch.empty((n,), device=xs_c.device, dtype=torch.float32)
+            block_d = triton.next_power_of_2(d)
+            num_warps = 2 if block_d <= 256 else 4
+            _triton_ortho_rmsnorm_cat_fwd_kernel[(n,)](
+                xs_c,
+                yc_c,
+                w_skip,
+                w_coarse,
+                out,
+                rstd_s,
+                rstd_c,
+                raw_norm_c,
+                dot_sc,
+                d,
+                EPS_NORM=eps_norm,
+                EPS_L2=1e-6,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+            ctx.save_for_backward(
+                xs_c, yc_c, w_skip, w_coarse, rstd_s, rstd_c, raw_norm_c, dot_sc
+            )
+            ctx.meta = (xs_c.shape, xs_c.dtype, yc_c.dtype, n, d, block_d)
+            return out
+
+        @staticmethod
+        def backward(ctx, d_out: torch.Tensor):
+            xs_c, yc_c, w_skip, w_coarse, rstd_s, rstd_c, raw_norm_c, dot_sc = (
+                ctx.saved_tensors
+            )
+            shape, xs_dtype, yc_dtype, n, d, block_d = ctx.meta
+            d_out_c = d_out.contiguous()
+            dxs = torch.empty(shape, device=d_out.device, dtype=xs_dtype)
+            dyc = torch.empty(shape, device=d_out.device, dtype=yc_dtype)
+            num_progs = min(n, 512)
+            dws_part = torch.empty((num_progs, d), device=d_out.device, dtype=torch.float32)
+            dwc_part = torch.empty((num_progs, d), device=d_out.device, dtype=torch.float32)
+            _triton_ortho_rmsnorm_cat_bwd_kernel[(num_progs,)](
+                xs_c,
+                yc_c,
+                w_skip,
+                w_coarse,
+                rstd_s,
+                rstd_c,
+                raw_norm_c,
+                dot_sc,
+                d_out_c,
+                dxs,
+                dyc,
+                dws_part,
+                dwc_part,
+                n,
+                d,
+                EPS_L2=1e-6,
+                NUM_PROGS=num_progs,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            dws = dws_part.sum(dim=0).to(dtype=w_skip.dtype)
+            dwc = dwc_part.sum(dim=0).to(dtype=w_coarse.dtype)
+            return dxs, dyc, dws, dwc, None, None
+
+    # -------------------------------------------------------------------------
+    # 8. Fused BandSplit Kernels (Chunk Norm + Permute + Frame Power,
+    #    BandInputGroup Spatial Cues & Features, Bias+SiLU, Cue FiLM Gate)
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_chunk_peak_kernel(
+        RI_PTR,
+        MASK_PTR,
+        PEAK_PART_PTR,
+        B,
+        F_BINS,
+        T_FRAMES,
+        NUM_TILES_PER_B,
+        HAS_MASK: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile = tl.program_id(1)
+        total = 2 * F_BINS * T_FRAMES * 2
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        m = offs < total
+        vals = tl.abs(tl.load(RI_PTR + b * total + offs, mask=m, other=0.0).to(tl.float32))
+        if HAS_MASK:
+            t_idx = (offs // 2) % T_FRAMES
+            mv = tl.load(MASK_PTR + b * T_FRAMES + t_idx, mask=m, other=0.0).to(tl.float32)
+            vals = vals * mv
+        p = tl.max(vals, axis=0)
+        tl.store(PEAK_PART_PTR + b * NUM_TILES_PER_B + tile, p)
+
+    @triton.jit
+    def _triton_chunk_rms_kernel(
+        RI_PTR,
+        MASK_PTR,
+        PEAK_PTR,
+        SUM_SQ_PTR,
+        B,
+        F_BINS,
+        T_FRAMES,
+        HAS_MASK: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile = tl.program_id(1)
+        total = 2 * F_BINS * T_FRAMES * 2
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        m = offs < total
+        peak = tl.load(PEAK_PTR + b)
+        safe_peak = tl.maximum(peak, 1e-38)
+        ri = tl.load(RI_PTR + b * total + offs, mask=m, other=0.0).to(tl.float32)
+        scaled = tl.where(peak > 0.0, ri / safe_peak, 0.0)
+        sq = scaled * scaled
+        if HAS_MASK:
+            t_idx = (offs // 2) % T_FRAMES
+            mv = tl.load(MASK_PTR + b * T_FRAMES + t_idx, mask=m, other=0.0).to(tl.float32)
+            sq = sq * mv
+        s = tl.sum(tl.where(m, sq, 0.0).to(tl.float64), axis=0)
+        tl.atomic_add(SUM_SQ_PTR + b, s)
+
+    @triton.jit
+    def _triton_chunk_norm_permute_kernel(
+        RI_PTR,
+        PEAK_PTR,
+        REL_RMS_PTR,
+        OUT_PTR,
+        FRAME_POW_PTR,
+        B,
+        F_BINS,
+        T_FRAMES,
+        BLOCK_F: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        # Input:  [B, 2, F, T, 2]
+        # Output: [B, T, F, 2, 2] + frame_power [B, T] (fp64 accumulated)
+        b = tl.program_id(0)
+        pid_f = tl.program_id(1)
+        pid_t = tl.program_id(2)
+
+        offs_f = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        mask_f = offs_f < F_BINS
+        mask_t = offs_t < T_FRAMES
+        mask_ft = mask_f[:, None] & mask_t[None, :]
+
+        peak = tl.load(PEAK_PTR + b)
+        rel_rms = tl.load(REL_RMS_PTR + b)
+        safe_peak = tl.maximum(peak, 1e-38)
+        safe_rms = tl.maximum(rel_rms, 1e-30)
+        valid_scale = (peak > 0.0) & (rel_rms > 0.0)
+
+        in_base = RI_PTR + b * (2 * F_BINS * T_FRAMES * 2)
+        ch_stride = F_BINS * T_FRAMES * 2
+        ft_in = (offs_f[:, None] * T_FRAMES + offs_t[None, :]) * 2
+
+        lr = tl.load(in_base + ft_in, mask=mask_ft, other=0.0).to(tl.float32)
+        li = tl.load(in_base + ft_in + 1, mask=mask_ft, other=0.0).to(tl.float32)
+        rr = tl.load(in_base + ch_stride + ft_in, mask=mask_ft, other=0.0).to(tl.float32)
+        ri = tl.load(in_base + ch_stride + ft_in + 1, mask=mask_ft, other=0.0).to(tl.float32)
+
+        # Exact two-step LAPACK scaling (never multiplies peak * rel_rms in fp32)
+        lr = tl.where(valid_scale, (lr / safe_peak) / safe_rms, 0.0)
+        li = tl.where(valid_scale, (li / safe_peak) / safe_rms, 0.0)
+        rr = tl.where(valid_scale, (rr / safe_peak) / safe_rms, 0.0)
+        ri = tl.where(valid_scale, (ri / safe_peak) / safe_rms, 0.0)
+
+        # Store transposed [B, T, F, 2, 2]
+        out_base = OUT_PTR + b * (T_FRAMES * F_BINS * 4)
+        tf_out = (offs_t[:, None] * F_BINS + offs_f[None, :]) * 4
+        mask_tf = mask_t[:, None] & mask_f[None, :]
+        tl.store(out_base + tf_out + 0, tl.trans(lr), mask=mask_tf)
+        tl.store(out_base + tf_out + 1, tl.trans(li), mask=mask_tf)
+        tl.store(out_base + tf_out + 2, tl.trans(rr), mask=mask_tf)
+        tl.store(out_base + tf_out + 3, tl.trans(ri), mask=mask_tf)
+
+        # Accumulate per-frame sum of squares across F in fp64
+        sq_f = lr * lr + li * li + rr * rr + ri * ri
+        frame_sq = tl.sum(tl.where(mask_ft, sq_f, 0.0).to(tl.float64), axis=0)
+        tl.atomic_add(FRAME_POW_PTR + b * T_FRAMES + offs_t, frame_sq, mask=mask_t)
+
+    def _triton_chunk_norm_and_frame_power(
+        real_imag: torch.Tensor,
+        frame_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ri_c = real_imag.float().contiguous()
+        b, _c, f_bins, t_frames, _ri = ri_c.shape
+        total = 2 * f_bins * t_frames * 2
+        block = 1024
+        num_tiles = triton.cdiv(total, block)
+        has_mask = frame_mask is not None
+        mask_c = (
+            frame_mask.to(device=ri_c.device, dtype=torch.float32).contiguous()
+            if has_mask
+            else torch.empty(1, device=ri_c.device, dtype=torch.float32)
+        )
+        peak_part = torch.empty((b, num_tiles), device=ri_c.device, dtype=torch.float32)
+        _triton_chunk_peak_kernel[(b, num_tiles)](
+            ri_c,
+            mask_c,
+            peak_part,
+            b,
+            f_bins,
+            t_frames,
+            num_tiles,
+            HAS_MASK=has_mask,
+            BLOCK=block,
+            num_warps=4,
+        )
+        peak = peak_part.amax(dim=1)
+        sum_sq = torch.zeros((b,), device=ri_c.device, dtype=torch.float64)
+        _triton_chunk_rms_kernel[(b, num_tiles)](
+            ri_c,
+            mask_c,
+            peak,
+            sum_sq,
+            b,
+            f_bins,
+            t_frames,
+            HAS_MASK=has_mask,
+            BLOCK=block,
+            num_warps=4,
+        )
+        if has_mask:
+            denom = (mask_c.sum(dim=1).double() * float(f_bins * 4)).clamp_min(1.0)
+        else:
+            denom = float(t_frames * f_bins * 4)
+        rel_rms = (sum_sq / denom).sqrt().float()
+
+        out = torch.empty((b, t_frames, f_bins, 2, 2), device=ri_c.device, dtype=torch.float32)
+        frame_sq = torch.zeros((b, t_frames), device=ri_c.device, dtype=torch.float64)
+        block_f, block_t = 32, 32
+        _triton_chunk_norm_permute_kernel[
+            (b, triton.cdiv(f_bins, block_f), triton.cdiv(t_frames, block_t))
+        ](
+            ri_c,
+            peak,
+            rel_rms,
+            out,
+            frame_sq,
+            b,
+            f_bins,
+            t_frames,
+            BLOCK_F=block_f,
+            BLOCK_T=block_t,
+            num_warps=4,
+        )
+        frame_power = (frame_sq / float(f_bins * 4)).float().unsqueeze(-1)
+        return out, frame_power
+
+    @triton.jit
+    def _triton_band_input_fwd_kernel(
+        RI_PTR,
+        FIDX_PTR,
+        BMASK_PTR,
+        INVB_PTR,
+        GAMMA_PTR,
+        FEAT_NBT_PTR,
+        MSQ_PTR,
+        SPATIAL_PTR,
+        INVRMS_PTR,
+        BT,
+        F_BINS,
+        N_G,
+        W: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+    ):
+        bt = tl.program_id(0)
+        n = tl.program_id(1)
+        offs_w = tl.arange(0, BLOCK_W)
+        mask_w = offs_w < W
+
+        f_idx = tl.load(FIDX_PTR + n * W + offs_w, mask=mask_w, other=0)
+        bm = tl.load(BMASK_PTR + n * W + offs_w, mask=mask_w, other=0.0).to(tl.float32)
+        inv_b = tl.load(INVB_PTR + n).to(tl.float32)
+
+        ri_off = (bt * F_BINS + f_idx) * 4
+        lr = tl.load(RI_PTR + ri_off + 0, mask=mask_w, other=0.0).to(tl.float32) * bm
+        li = tl.load(RI_PTR + ri_off + 1, mask=mask_w, other=0.0).to(tl.float32) * bm
+        rr = tl.load(RI_PTR + ri_off + 2, mask=mask_w, other=0.0).to(tl.float32) * bm
+        ri = tl.load(RI_PTR + ri_off + 3, mask=mask_w, other=0.0).to(tl.float32) * bm
+
+        left_pow = tl.sum(lr * lr + li * li, axis=0)
+        right_pow = tl.sum(rr * rr + ri * ri, axis=0)
+        cross_r = tl.sum(lr * rr + li * ri, axis=0)
+        cross_i = tl.sum(li * rr - lr * ri, axis=0)
+
+        total_pow = left_pow + right_pow
+        mid_pow = (0.25 * inv_b) * tl.maximum(total_pow + 2.0 * cross_r, 0.0)
+        side_pow = (0.25 * inv_b) * tl.maximum(total_pow - 2.0 * cross_r, 0.0)
+        ms_log_ratio = tl.minimum(
+            tl.maximum(0.5 * tl.math.log((mid_pow + 1e-14) / (side_pow + 1e-14)), -14.0),
+            14.0,
+        )
+        coh_denom = (
+            tl.math.sqrt(tl.maximum(left_pow, 0.0))
+            * tl.math.sqrt(tl.maximum(right_pow, 0.0))
+            + 1e-14
+        )
+        coh_real = tl.minimum(tl.maximum(cross_r / coh_denom, -1.0), 1.0)
+        coh_imag = tl.minimum(tl.maximum(cross_i / coh_denom, -1.0), 1.0)
+
+        mean_sq = (0.25 * inv_b) * total_pow
+        inv_rms = tl.math.rsqrt(mean_sq + 1e-14)
+
+        tl.store(MSQ_PTR + bt * N_G + n, mean_sq)
+        tl.store(INVRMS_PTR + bt * N_G + n, inv_rms)
+        sp_base = (bt * N_G + n) * 3
+        tl.store(SPATIAL_PTR + sp_base + 0, ms_log_ratio)
+        tl.store(SPATIAL_PTR + sp_base + 1, coh_real)
+        tl.store(SPATIAL_PTR + sp_base + 2, coh_imag)
+
+        fw = W * 4
+        g_base = GAMMA_PTR + n * fw
+        f_base = FEAT_NBT_PTR + (n * BT + bt) * fw
+        g0 = tl.load(g_base + offs_w * 4 + 0, mask=mask_w, other=0.0).to(tl.float32)
+        g1 = tl.load(g_base + offs_w * 4 + 1, mask=mask_w, other=0.0).to(tl.float32)
+        g2 = tl.load(g_base + offs_w * 4 + 2, mask=mask_w, other=0.0).to(tl.float32)
+        g3 = tl.load(g_base + offs_w * 4 + 3, mask=mask_w, other=0.0).to(tl.float32)
+
+        tl.store(f_base + offs_w * 4 + 0, lr * inv_rms * g0, mask=mask_w)
+        tl.store(f_base + offs_w * 4 + 1, li * inv_rms * g1, mask=mask_w)
+        tl.store(f_base + offs_w * 4 + 2, rr * inv_rms * g2, mask=mask_w)
+        tl.store(f_base + offs_w * 4 + 3, ri * inv_rms * g3, mask=mask_w)
+
+    @triton.jit
+    def _triton_band_input_bwd_gamma_kernel(
+        RI_PTR,
+        FIDX_PTR,
+        BMASK_PTR,
+        INVRMS_PTR,
+        DFEAT_NBT_PTR,
+        DGAMMA_PTR,
+        BT,
+        F_BINS,
+        N_G,
+        W: tl.constexpr,
+        BLOCK_BT: tl.constexpr,
+    ):
+        n = tl.program_id(0)
+        w = tl.program_id(1)
+        f_idx = tl.load(FIDX_PTR + n * W + w)
+        bm = tl.load(BMASK_PTR + n * W + w).to(tl.float32)
+        fw = W * 4
+
+        acc0 = tl.zeros([], dtype=tl.float32)
+        acc1 = tl.zeros([], dtype=tl.float32)
+        acc2 = tl.zeros([], dtype=tl.float32)
+        acc3 = tl.zeros([], dtype=tl.float32)
+
+        if bm != 0.0:
+            df_base = DFEAT_NBT_PTR + n * BT * fw + w * 4
+            for start_bt in range(0, BT, BLOCK_BT):
+                offs_bt = start_bt + tl.arange(0, BLOCK_BT)
+                m = offs_bt < BT
+                inv_rms = tl.load(INVRMS_PTR + offs_bt * N_G + n, mask=m, other=0.0)
+                scale = bm * inv_rms
+                ri_off = (offs_bt * F_BINS + f_idx) * 4
+                df_off = offs_bt * fw
+
+                lr = tl.load(RI_PTR + ri_off + 0, mask=m, other=0.0).to(tl.float32)
+                li = tl.load(RI_PTR + ri_off + 1, mask=m, other=0.0).to(tl.float32)
+                rr = tl.load(RI_PTR + ri_off + 2, mask=m, other=0.0).to(tl.float32)
+                ri = tl.load(RI_PTR + ri_off + 3, mask=m, other=0.0).to(tl.float32)
+
+                df0 = tl.load(df_base + df_off + 0, mask=m, other=0.0).to(tl.float32)
+                df1 = tl.load(df_base + df_off + 1, mask=m, other=0.0).to(tl.float32)
+                df2 = tl.load(df_base + df_off + 2, mask=m, other=0.0).to(tl.float32)
+                df3 = tl.load(df_base + df_off + 3, mask=m, other=0.0).to(tl.float32)
+
+                acc0 += tl.sum(df0 * lr * scale, axis=0)
+                acc1 += tl.sum(df1 * li * scale, axis=0)
+                acc2 += tl.sum(df2 * rr * scale, axis=0)
+                acc3 += tl.sum(df3 * ri * scale, axis=0)
+
+        dg_base = DGAMMA_PTR + n * fw + w * 4
+        tl.store(dg_base + 0, acc0)
+        tl.store(dg_base + 1, acc1)
+        tl.store(dg_base + 2, acc2)
+        tl.store(dg_base + 3, acc3)
+
+    class _TritonBandInputFeaturesFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            real_imag: torch.Tensor,
+            freq_indices: torch.Tensor,
+            bin_mask: torch.Tensor,
+            inv_bins: torch.Tensor,
+            gamma: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            ri_c = real_imag.float().contiguous()
+            b, t, f_bins = ri_c.shape[0], ri_c.shape[1], ri_c.shape[2]
+            bt = b * t
+            n_g, w = freq_indices.shape
+            fw = w * 4
+            feat_nbt = torch.empty((n_g, bt, fw), device=ri_c.device, dtype=torch.float32)
+            msq = torch.empty((b, t, n_g), device=ri_c.device, dtype=torch.float32)
+            spatial = torch.empty((b, t, n_g, 3), device=ri_c.device, dtype=torch.float32)
+            inv_rms = torch.empty((bt, n_g), device=ri_c.device, dtype=torch.float32)
+            block_w = triton.next_power_of_2(w)
+            _triton_band_input_fwd_kernel[(bt, n_g)](
+                ri_c,
+                freq_indices,
+                bin_mask,
+                inv_bins,
+                gamma.float(),
+                feat_nbt,
+                msq,
+                spatial,
+                inv_rms,
+                bt,
+                f_bins,
+                n_g,
+                W=w,
+                BLOCK_W=block_w,
+                num_warps=2 if block_w <= 64 else 4,
+            )
+            ctx.save_for_backward(ri_c, freq_indices, bin_mask, inv_rms)
+            ctx.meta = (bt, f_bins, n_g, w, gamma.dtype)
+            return feat_nbt, msq, spatial
+
+        @staticmethod
+        def backward(ctx, d_feat_nbt, _d_msq, _d_spatial):
+            ri_c, freq_indices, bin_mask, inv_rms = ctx.saved_tensors
+            bt, f_bins, n_g, w, gamma_dtype = ctx.meta
+            df_c = d_feat_nbt.float().contiguous()
+            d_gamma = torch.empty((n_g, w * 4), device=df_c.device, dtype=torch.float32)
+            _triton_band_input_bwd_gamma_kernel[(n_g, w)](
+                ri_c,
+                freq_indices,
+                bin_mask,
+                inv_rms,
+                df_c,
+                d_gamma,
+                bt,
+                f_bins,
+                n_g,
+                W=w,
+                BLOCK_BT=64,
+                num_warps=2,
+            )
+            return None, None, None, None, d_gamma.to(dtype=gamma_dtype)
+
+    @triton.jit
+    def _triton_nbt_bias_act_fwd_kernel(
+        X_NBT_PTR,
+        BIAS_PTR,
+        Y_BTN_PTR,
+        BT,
+        N_G,
+        D,
+        APPLY_SILU: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        bt = tl.program_id(0)
+        n = tl.program_id(1)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(X_NBT_PTR + (n * BT + bt) * D + offs, mask=mask, other=0.0).to(tl.float32)
+        b = tl.load(BIAS_PTR + n * D + offs, mask=mask, other=0.0).to(tl.float32)
+        v = x + b
+        if APPLY_SILU:
+            v = v * tl.sigmoid(v)
+        tl.store(Y_BTN_PTR + (bt * N_G + n) * D + offs, v.to(Y_BTN_PTR.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _triton_nbt_bias_act_bwd_kernel(
+        X_NBT_PTR,
+        BIAS_PTR,
+        DY_BTN_PTR,
+        DX_NBT_PTR,
+        DB_PTR,
+        BT,
+        N_G,
+        D,
+        APPLY_SILU: tl.constexpr,
+        BLOCK_BT: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        n = tl.program_id(0)
+        tile_d = tl.program_id(1)
+        offs_d = tile_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        b_val = tl.load(BIAS_PTR + n * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        db_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for start_bt in range(0, BT, BLOCK_BT):
+            offs_bt = start_bt + tl.arange(0, BLOCK_BT)
+            mask_bt = offs_bt < BT
+            mask_bd = mask_bt[:, None] & mask_d[None, :]
+            dy = tl.load(
+                DY_BTN_PTR + (offs_bt[:, None] * N_G + n) * D + offs_d[None, :],
+                mask=mask_bd,
+                other=0.0,
+            ).to(tl.float32)
+            if APPLY_SILU:
+                x = tl.load(
+                    X_NBT_PTR + (n * BT + offs_bt[:, None]) * D + offs_d[None, :],
+                    mask=mask_bd,
+                    other=0.0,
+                ).to(tl.float32)
+                v = x + b_val[None, :]
+                sig = tl.sigmoid(v)
+                dx = dy * sig * (1.0 + v * (1.0 - sig))
+            else:
+                dx = dy
+            db_acc += tl.sum(tl.where(mask_bd, dx, 0.0), axis=0)
+            tl.store(
+                DX_NBT_PTR + (n * BT + offs_bt[:, None]) * D + offs_d[None, :],
+                dx.to(DX_NBT_PTR.dtype.element_ty),
+                mask=mask_bd,
+            )
+
+        tl.store(DB_PTR + n * D + offs_d, db_acc.to(DB_PTR.dtype.element_ty), mask=mask_d)
+
+    class _TritonNBTBiasActFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            x_nbt: torch.Tensor,
+            bias: torch.Tensor,
+            b: int,
+            t: int,
+            apply_silu: bool,
+        ) -> torch.Tensor:
+            x_c = x_nbt.contiguous()
+            bias_c = bias.contiguous()
+            n_g, bt, d = x_c.shape
+            y = torch.empty((b, t, n_g, d), device=x_c.device, dtype=x_c.dtype)
+            block_d = triton.next_power_of_2(d)
+            _triton_nbt_bias_act_fwd_kernel[(bt, n_g)](
+                x_c,
+                bias_c,
+                y,
+                bt,
+                n_g,
+                d,
+                APPLY_SILU=apply_silu,
+                BLOCK_D=block_d,
+                num_warps=2 if block_d <= 256 else 4,
+            )
+            ctx.save_for_backward(x_c if apply_silu else torch.empty(1, device=x_c.device), bias_c)
+            ctx.meta = (n_g, bt, d, apply_silu, x_c.dtype, bias.dtype)
+            return y
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            x_c, bias_c = ctx.saved_tensors
+            n_g, bt, d, apply_silu, x_dtype, b_dtype = ctx.meta
+            dy_c = dy.contiguous()
+            dx_nbt = torch.empty((n_g, bt, d), device=dy.device, dtype=x_dtype)
+            db = torch.empty((n_g, d), device=dy.device, dtype=b_dtype)
+            block_d = min(64, triton.next_power_of_2(d))
+            _triton_nbt_bias_act_bwd_kernel[(n_g, triton.cdiv(d, block_d))](
+                x_c,
+                bias_c,
+                dy_c,
+                dx_nbt,
+                db,
+                bt,
+                n_g,
+                d,
+                APPLY_SILU=apply_silu,
+                BLOCK_BT=32,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            return dx_nbt, db, None, None, None
+
+    @triton.jit
+    def _triton_cue_film_fwd_kernel(
+        OUT_PTR,
+        CUE_PTR,
+        META_PTR,
+        Y_PTR,
+        N_BANDS,
+        D,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        n = row % N_BANDS
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        o = tl.load(OUT_PTR + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        c_base = CUE_PTR + row * (2 * D)
+        sc = tl.load(c_base + offs, mask=mask, other=0.0).to(tl.float32)
+        sh = tl.load(c_base + D + offs, mask=mask, other=0.0).to(tl.float32)
+        mt = tl.load(META_PTR + n * D + offs, mask=mask, other=0.0).to(tl.float32)
+        y = o * tl.sigmoid(sc) + sh + mt
+        tl.store(Y_PTR + row * D + offs, y, mask=mask)
+
+    @triton.jit
+    def _triton_cue_film_bwd_kernel(
+        OUT_PTR,
+        CUE_PTR,
+        DY_PTR,
+        DOUT_PTR,
+        DCUE_PTR,
+        DMETA_PTR,
+        BT,
+        N_BANDS,
+        D,
+        BLOCK_BT: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        n = tl.program_id(0)
+        tile_d = tl.program_id(1)
+        offs_d = tile_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        dmeta_acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for start_bt in range(0, BT, BLOCK_BT):
+            offs_bt = start_bt + tl.arange(0, BLOCK_BT)
+            mask_bt = offs_bt < BT
+            mask_bd = mask_bt[:, None] & mask_d[None, :]
+            rows = offs_bt * N_BANDS + n
+
+            o = tl.load(OUT_PTR + rows[:, None] * D + offs_d[None, :], mask=mask_bd, other=0.0).to(tl.float32)
+            dy = tl.load(DY_PTR + rows[:, None] * D + offs_d[None, :], mask=mask_bd, other=0.0).to(tl.float32)
+            sc = tl.load(CUE_PTR + rows[:, None] * (2 * D) + offs_d[None, :], mask=mask_bd, other=0.0).to(tl.float32)
+            sig = tl.sigmoid(sc)
+            do = dy * sig
+            dsc = dy * o * sig * (1.0 - sig)
+            dmeta_acc += tl.sum(tl.where(mask_bd, dy, 0.0), axis=0)
+
+            tl.store(DOUT_PTR + rows[:, None] * D + offs_d[None, :], do, mask=mask_bd)
+            tl.store(DCUE_PTR + rows[:, None] * (2 * D) + offs_d[None, :], dsc, mask=mask_bd)
+            tl.store(DCUE_PTR + rows[:, None] * (2 * D) + D + offs_d[None, :], dy, mask=mask_bd)
+
+        tl.store(DMETA_PTR + n * D + offs_d, dmeta_acc, mask=mask_d)
+
+    class _TritonCueFiLMFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            output: torch.Tensor,
+            cue_proj: torch.Tensor,
+            metadata_tokens: torch.Tensor,
+        ) -> torch.Tensor:
+            out_c = output.float().contiguous()
+            cue_c = cue_proj.float().contiguous()
+            meta_c = metadata_tokens.float().contiguous()
+            b, t, n_bands, d = out_c.shape
+            y = torch.empty_like(out_c)
+            block_d = triton.next_power_of_2(d)
+            _triton_cue_film_fwd_kernel[(b * t * n_bands,)](
+                out_c,
+                cue_c,
+                meta_c,
+                y,
+                n_bands,
+                d,
+                BLOCK_D=block_d,
+                num_warps=2 if block_d <= 256 else 4,
+            )
+            ctx.save_for_backward(out_c, cue_c)
+            ctx.meta = (b, t, n_bands, d, metadata_tokens.shape)
+            return y
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            out_c, cue_c = ctx.saved_tensors
+            b, t, n_bands, d, meta_shape = ctx.meta
+            dy_c = dy.float().contiguous()
+            d_out = torch.empty_like(out_c)
+            d_cue = torch.empty_like(cue_c)
+            d_meta = torch.empty((n_bands, d), device=dy.device, dtype=torch.float32)
+            block_d = min(64, triton.next_power_of_2(d))
+            _triton_cue_film_bwd_kernel[(n_bands, triton.cdiv(d, block_d))](
+                out_c,
+                cue_c,
+                dy_c,
+                d_out,
+                d_cue,
+                d_meta,
+                b * t,
+                n_bands,
+                d,
+                BLOCK_BT=32,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            return d_out, d_cue, d_meta.reshape(meta_shape)
+
+    # -------------------------------------------------------------------------
+    # 9. Fused MaskHead & BandMaskGroup Kernels (Residual+SiLU, Overlap-Add
+    #    Bias+Weight+Scatter, Fused 5-tap Seam DW+SiLU+PW+Residual+Permute)
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_residual_silu_fwd_kernel(
+        H_PTR,
+        X_PTR,
+        Y_PTR,
+        N_ELEM,
+        BLOCK: tl.constexpr,
+    ):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = offs < N_ELEM
+        h = tl.load(H_PTR + offs, mask=m, other=0.0).to(tl.float32)
+        x = tl.load(X_PTR + offs, mask=m, other=0.0).to(tl.float32)
+        y = h + x * tl.sigmoid(x)
+        tl.store(Y_PTR + offs, y.to(Y_PTR.dtype.element_ty), mask=m)
+
+    @triton.jit
+    def _triton_residual_silu_bwd_kernel(
+        X_PTR,
+        DY_PTR,
+        DX_PTR,
+        N_ELEM,
+        BLOCK: tl.constexpr,
+    ):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = offs < N_ELEM
+        x = tl.load(X_PTR + offs, mask=m, other=0.0).to(tl.float32)
+        dy = tl.load(DY_PTR + offs, mask=m, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(x)
+        dx = dy * sig * (1.0 + x * (1.0 - sig))
+        tl.store(DX_PTR + offs, dx.to(DX_PTR.dtype.element_ty), mask=m)
+
+    class _TritonResidualSiLUFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, h: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+            h_c = h.contiguous()
+            x_c = x.contiguous()
+            y = torch.empty_like(h_c)
+            n = h_c.numel()
+            block = 1024
+            _triton_residual_silu_fwd_kernel[(triton.cdiv(n, block),)](
+                h_c, x_c, y, n, BLOCK=block, num_warps=4
+            )
+            ctx.save_for_backward(x_c)
+            return y
+
+        @staticmethod
+        def backward(ctx, dy: torch.Tensor):
+            (x_c,) = ctx.saved_tensors
+            dy_c = dy.contiguous()
+            dx = torch.empty_like(x_c)
+            n = x_c.numel()
+            block = 1024
+            _triton_residual_silu_bwd_kernel[(triton.cdiv(n, block),)](
+                x_c, dy_c, dx, n, BLOCK=block, num_warps=4
+            )
+            return dy_c, dx
+
+    @triton.jit
+    def _triton_mask_scatter_fwd_kernel(
+        RAW_NBT_PTR,
+        BIAS_PTR,
+        FIDX_PTR,
+        BWEIGHT_PTR,
+        OUT_PTR,
+        T_FRAMES,
+        F_BINS,
+        N_G,
+        W: tl.constexpr,
+        TOTAL_C: tl.constexpr,
+    ):
+        # RAW_NBT: [N_G, B*T, W * TOTAL_C * 2], OUT: [B, TOTAL_C, T, F, 2]
+        bt = tl.program_id(0)
+        n = tl.program_id(1)
+        b = bt // T_FRAMES
+        t = bt % T_FRAMES
+        q_dim = W * TOTAL_C * 2
+        raw_base = RAW_NBT_PTR + (n * tl.num_programs(0) + bt) * q_dim
+        bias_base = BIAS_PTR + n * q_dim
+        out_bt_base = OUT_PTR + b * (TOTAL_C * T_FRAMES * F_BINS * 2) + t * (F_BINS * 2)
+        c_stride = T_FRAMES * F_BINS * 2
+
+        offs_c = tl.arange(0, 16)
+        mask_c = offs_c < (TOTAL_C * 2)
+        ch_idx = offs_c // 2
+        ri_idx = offs_c % 2
+
+        for w in range(0, W):
+            bw = tl.load(BWEIGHT_PTR + n * W + w).to(tl.float32)
+            if bw != 0.0:
+                f_idx = tl.load(FIDX_PTR + n * W + w)
+                q_off = w * (TOTAL_C * 2) + offs_c
+                rv = tl.load(raw_base + q_off, mask=mask_c, other=0.0).to(tl.float32)
+                bv = tl.load(bias_base + q_off, mask=mask_c, other=0.0).to(tl.float32)
+                val = (rv + bv) * bw
+                out_ptrs = out_bt_base + ch_idx * c_stride + f_idx * 2 + ri_idx
+                tl.atomic_add(out_ptrs, val, mask=mask_c)
+
+    @triton.jit
+    def _triton_mask_gather_bwd_kernel(
+        DOUT_PTR,
+        FIDX_PTR,
+        BWEIGHT_PTR,
+        DRAW_NBT_PTR,
+        DBIAS_PTR,
+        BT,
+        T_FRAMES,
+        F_BINS,
+        N_G,
+        W: tl.constexpr,
+        TOTAL_C: tl.constexpr,
+        BLOCK_BT: tl.constexpr,
+    ):
+        # One CTA per (n, w) loops over BT -> ZERO atomics for d_bias!
+        n = tl.program_id(0)
+        w = tl.program_id(1)
+        bw = tl.load(BWEIGHT_PTR + n * W + w).to(tl.float32)
+        f_idx = tl.load(FIDX_PTR + n * W + w)
+        q_dim = W * TOTAL_C * 2
+        c2 = TOTAL_C * 2
+        c_stride = T_FRAMES * F_BINS * 2
+        b_stride = TOTAL_C * c_stride
+
+        offs_c = tl.arange(0, 16)
+        mask_c = offs_c < c2
+        ch_idx = offs_c // 2
+        ri_idx = offs_c % 2
+        db_acc = tl.zeros([16], dtype=tl.float32)
+
+        for start_bt in range(0, BT, BLOCK_BT):
+            offs_bt = start_bt + tl.arange(0, BLOCK_BT)
+            mask_bt = offs_bt < BT
+            mask_bc = mask_bt[:, None] & mask_c[None, :]
+            if bw != 0.0:
+                b_i = offs_bt // T_FRAMES
+                t_i = offs_bt % T_FRAMES
+                do_ptrs = (
+                    DOUT_PTR
+                    + b_i[:, None] * b_stride
+                    + ch_idx[None, :] * c_stride
+                    + t_i[:, None] * (F_BINS * 2)
+                    + f_idx * 2
+                    + ri_idx[None, :]
+                )
+                val = tl.load(do_ptrs, mask=mask_bc, other=0.0).to(tl.float32) * bw
+            else:
+                val = tl.zeros([BLOCK_BT, 16], dtype=tl.float32)
+            db_acc += tl.sum(tl.where(mask_bc, val, 0.0), axis=0)
+            dr_ptrs = (
+                DRAW_NBT_PTR
+                + (n * BT + offs_bt[:, None]) * q_dim
+                + w * c2
+                + offs_c[None, :]
+            )
+            tl.store(dr_ptrs, val, mask=mask_bc)
+
+        tl.store(DBIAS_PTR + n * q_dim + w * c2 + offs_c, db_acc, mask=mask_c)
+
+    class _TritonMaskOverlapAddFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            b: int,
+            t: int,
+            f_bins: int,
+            total_c: int,
+            freq_indices_list: tuple[torch.Tensor, ...],
+            bin_weights_list: tuple[torch.Tensor, ...],
+            *raw_and_biases: torch.Tensor,
+        ) -> torch.Tensor:
+            num_groups = len(freq_indices_list)
+            output = torch.zeros(
+                (b, total_c, t, f_bins, 2),
+                device=raw_and_biases[0].device,
+                dtype=torch.float32,
+            )
+            bt = b * t
+            for g in range(num_groups):
+                raw_nbt = raw_and_biases[2 * g].float().contiguous()
+                bias = raw_and_biases[2 * g + 1].float().contiguous()
+                fidx = freq_indices_list[g]
+                bw = bin_weights_list[g]
+                n_g, w = fidx.shape
+                _triton_mask_scatter_fwd_kernel[(bt, n_g)](
+                    raw_nbt,
+                    bias,
+                    fidx,
+                    bw,
+                    output,
+                    t,
+                    f_bins,
+                    n_g,
+                    W=w,
+                    TOTAL_C=total_c,
+                    num_warps=2,
+                )
+            ctx.meta = (b, t, f_bins, total_c, num_groups, freq_indices_list, bin_weights_list)
+            return output
+
+        @staticmethod
+        def backward(ctx, d_output: torch.Tensor):
+            b, t, f_bins, total_c, num_groups, freq_indices_list, bin_weights_list = (
+                ctx.meta
+            )
+            do_c = d_output.float().contiguous()
+            bt = b * t
+            grads: list[torch.Tensor] = []
+            for g in range(num_groups):
+                fidx = freq_indices_list[g]
+                bw = bin_weights_list[g]
+                n_g, w = fidx.shape
+                q_dim = w * total_c * 2
+                d_raw = torch.empty((n_g, bt, q_dim), device=do_c.device, dtype=torch.float32)
+                d_bias = torch.empty((n_g, q_dim), device=do_c.device, dtype=torch.float32)
+                _triton_mask_gather_bwd_kernel[(n_g, w)](
+                    do_c,
+                    fidx,
+                    bw,
+                    d_raw,
+                    d_bias,
+                    bt,
+                    t,
+                    f_bins,
+                    n_g,
+                    W=w,
+                    TOTAL_C=total_c,
+                    BLOCK_BT=32,
+                    num_warps=2,
+                )
+                grads.append(d_raw)
+                grads.append(d_bias)
+            return (None, None, None, None, None, None, *grads)
+
+    @triton.jit
+    def _triton_seam_refine_fwd_kernel(
+        PART_PTR,
+        DWW_PTR,
+        DWB_PTR,
+        PWW_PTR,
+        PWB_PTR,
+        OUT_PTR,
+        PRE_PTR,
+        T_FRAMES,
+        F_BINS,
+        C_CH: tl.constexpr,
+        ADD_DIAG_BIAS: tl.constexpr,
+        SAVE_PRE: tl.constexpr,
+        BLOCK_F: tl.constexpr,
+    ):
+        # PART: [B, C_CH//2, T, F, 2] -> OUT: [B, C_CH//2, F, T, 2]
+        # Equivalent to: flat = part.permute(0,2,1,4,3).reshape(B*T, C_CH, F)
+        #                flat = flat + pw(silu(dw(flat)))
+        #                out  = flat.reshape(B, T, C_CH//2, 2, F).permute(0,2,4,1,3) [+ mask_bias]
+        bt = tl.program_id(0)
+        pid_f = tl.program_id(1)
+        b = bt // T_FRAMES
+        t = bt % T_FRAMES
+        offs_f = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        mask_f = offs_f < F_BINS
+
+        c_cplx: tl.constexpr = C_CH // 2
+        part_base = PART_PTR + b * (c_cplx * T_FRAMES * F_BINS * 2) + t * (F_BINS * 2)
+        part_c_stride = T_FRAMES * F_BINS * 2
+
+        offs_c = tl.arange(0, C_CH)
+        cc_idx = offs_c // 2
+        ri_idx = offs_c % 2
+
+        # 5-tap depthwise conv across F
+        acc = tl.broadcast_to(tl.load(DWB_PTR + offs_c)[:, None], [C_CH, BLOCK_F])
+        for k in tl.static_range(5):
+            pos = offs_f + (k - 2)
+            in_f = (pos >= 0) & (pos < F_BINS)
+            ptrs = (
+                part_base
+                + cc_idx[:, None] * part_c_stride
+                + pos[None, :] * 2
+                + ri_idx[:, None]
+            )
+            xv = tl.load(ptrs, mask=in_f[None, :], other=0.0)
+            wk = tl.load(DWW_PTR + offs_c * 5 + k)
+            acc += xv * wk[:, None]
+
+        if SAVE_PRE:
+            tl.store(
+                PRE_PTR + (bt * C_CH + offs_c[:, None]) * F_BINS + offs_f[None, :],
+                acc,
+                mask=mask_f[None, :],
+            )
+        act = acc * tl.sigmoid(acc)
+
+        # Exact IEEE fp32 C_CH x C_CH pointwise conv (C_CH in {4, 8})
+        out_val = tl.broadcast_to(tl.load(PWB_PTR + offs_c)[:, None], [C_CH, BLOCK_F])
+        for ci in tl.static_range(C_CH):
+            pw_col = tl.load(PWW_PTR + offs_c * C_CH + ci)
+            act_row = tl.sum(tl.where((offs_c == ci)[:, None], act, 0.0), axis=0)
+            out_val += pw_col[:, None] * act_row[None, :]
+
+        # Add residual x (at k=2 -> pos=offs_f)
+        x_cur = tl.load(
+            part_base
+            + cc_idx[:, None] * part_c_stride
+            + offs_f[None, :] * 2
+            + ri_idx[:, None],
+            mask=mask_f[None, :],
+            other=0.0,
+        )
+        out_val += x_cur
+
+        if ADD_DIAG_BIAS:
+            diag = (offs_c == 0) | (offs_c == 6)
+            out_val += tl.where(diag[:, None], 0.5, 0.0)
+
+        # Store directly in final [B, c_cplx, F, T, 2] layout
+        out_base = OUT_PTR + b * (c_cplx * F_BINS * T_FRAMES * 2) + t * 2
+        out_c_stride = F_BINS * T_FRAMES * 2
+        out_ptrs = (
+            out_base
+            + cc_idx[:, None] * out_c_stride
+            + offs_f[None, :] * (T_FRAMES * 2)
+            + ri_idx[:, None]
+        )
+        tl.store(out_ptrs, out_val, mask=mask_f[None, :])
+
+    @triton.jit
+    def _triton_seam_refine_bwd_p1_kernel(
+        DOUT_PTR,
+        PRE_PTR,
+        PWW_PTR,
+        DACT_PTR,
+        DPWW_PART_PTR,
+        DPWB_PART_PTR,
+        T_FRAMES,
+        F_BINS,
+        C_CH: tl.constexpr,
+        BLOCK_F: tl.constexpr,
+        N_SLOTS: tl.constexpr,
+    ):
+        bt = tl.program_id(0)
+        pid_f = tl.program_id(1)
+        b = bt // T_FRAMES
+        t = bt % T_FRAMES
+        offs_f = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        mask_f = offs_f < F_BINS
+
+        c_cplx: tl.constexpr = C_CH // 2
+        offs_c = tl.arange(0, C_CH)
+        cc_idx = offs_c // 2
+        ri_idx = offs_c % 2
+
+        out_base = DOUT_PTR + b * (c_cplx * F_BINS * T_FRAMES * 2) + t * 2
+        out_c_stride = F_BINS * T_FRAMES * 2
+        dy = tl.load(
+            out_base
+            + cc_idx[:, None] * out_c_stride
+            + offs_f[None, :] * (T_FRAMES * 2)
+            + ri_idx[:, None],
+            mask=mask_f[None, :],
+            other=0.0,
+        )
+        pre = tl.load(
+            PRE_PTR + (bt * C_CH + offs_c[:, None]) * F_BINS + offs_f[None, :],
+            mask=mask_f[None, :],
+            other=0.0,
+        )
+        sig = tl.sigmoid(pre)
+        act = pre * sig
+
+        slot = (bt * tl.num_programs(1) + pid_f) % N_SLOTS
+        dpwb_tile = tl.sum(tl.where(mask_f[None, :], dy, 0.0), axis=1)
+        tl.atomic_add(DPWB_PART_PTR + slot * C_CH + offs_c, dpwb_tile)
+
+        # d_pw_w[co, ci] += sum_f dy[co, f] * act[ci, f]; d_act[ci, f] = sum_co pw_w[co, ci] * dy[co, f]
+        d_act = tl.zeros([C_CH, BLOCK_F], dtype=tl.float32)
+        for ci in tl.static_range(C_CH):
+            act_ci = tl.sum(tl.where((offs_c == ci)[:, None], act, 0.0), axis=0)
+            dpw_col = tl.sum(tl.where(mask_f[None, :], dy * act_ci[None, :], 0.0), axis=1)
+            tl.atomic_add(
+                DPWW_PART_PTR + (slot * C_CH + offs_c) * C_CH + ci, dpw_col
+            )
+            pw_col = tl.load(PWW_PTR + offs_c * C_CH + ci)
+            d_act_ci = tl.sum(dy * pw_col[:, None], axis=0)
+            d_act = tl.where((offs_c == ci)[:, None], d_act_ci[None, :], d_act)
+
+        d_pre = d_act * sig * (1.0 + pre * (1.0 - sig))
+        tl.store(
+            DACT_PTR + (bt * C_CH + offs_c[:, None]) * F_BINS + offs_f[None, :],
+            d_pre,
+            mask=mask_f[None, :],
+        )
+
+    @triton.jit
+    def _triton_seam_refine_bwd_p2_kernel(
+        PART_PTR,
+        DOUT_PTR,
+        DPRE_PTR,
+        DWW_PTR,
+        DPART_PTR,
+        DDWW_PART_PTR,
+        DDWB_PART_PTR,
+        T_FRAMES,
+        F_BINS,
+        C_CH: tl.constexpr,
+        BLOCK_F: tl.constexpr,
+        N_SLOTS: tl.constexpr,
+    ):
+        bt = tl.program_id(0)
+        pid_f = tl.program_id(1)
+        b = bt // T_FRAMES
+        t = bt % T_FRAMES
+        offs_f = pid_f * BLOCK_F + tl.arange(0, BLOCK_F)
+        mask_f = offs_f < F_BINS
+
+        c_cplx: tl.constexpr = C_CH // 2
+        offs_c = tl.arange(0, C_CH)
+        cc_idx = offs_c // 2
+        ri_idx = offs_c % 2
+
+        part_base = PART_PTR + b * (c_cplx * T_FRAMES * F_BINS * 2) + t * (F_BINS * 2)
+        dpart_base = DPART_PTR + b * (c_cplx * T_FRAMES * F_BINS * 2) + t * (F_BINS * 2)
+        part_c_stride = T_FRAMES * F_BINS * 2
+
+        dpre_cur = tl.load(
+            DPRE_PTR + (bt * C_CH + offs_c[:, None]) * F_BINS + offs_f[None, :],
+            mask=mask_f[None, :],
+            other=0.0,
+        )
+        slot = (bt * tl.num_programs(1) + pid_f) % N_SLOTS
+        tl.atomic_add(
+            DDWB_PART_PTR + slot * C_CH + offs_c,
+            tl.sum(tl.where(mask_f[None, :], dpre_cur, 0.0), axis=1),
+        )
+
+        # Residual gradient from DOUT
+        out_base = DOUT_PTR + b * (c_cplx * F_BINS * T_FRAMES * 2) + t * 2
+        out_c_stride = F_BINS * T_FRAMES * 2
+        dx_acc = tl.load(
+            out_base
+            + cc_idx[:, None] * out_c_stride
+            + offs_f[None, :] * (T_FRAMES * 2)
+            + ri_idx[:, None],
+            mask=mask_f[None, :],
+            other=0.0,
+        )
+
+        for k in tl.static_range(5):
+            # dw_w[c, k] += sum_f dpre[c, f] * x[c, f + k - 2]
+            pos_x = offs_f + (k - 2)
+            in_x = (pos_x >= 0) & (pos_x < F_BINS)
+            xv = tl.load(
+                part_base
+                + cc_idx[:, None] * part_c_stride
+                + pos_x[None, :] * 2
+                + ri_idx[:, None],
+                mask=in_x[None, :],
+                other=0.0,
+            )
+            dw_k = tl.sum(tl.where(mask_f[None, :], dpre_cur * xv, 0.0), axis=1)
+            tl.atomic_add(DDWW_PART_PTR + (slot * C_CH + offs_c) * 5 + k, dw_k)
+
+            # dx[c, u] += dw_w[c, k] * dpre[c, u + 2 - k]
+            pos_y = offs_f + (2 - k)
+            in_y = (pos_y >= 0) & (pos_y < F_BINS)
+            dpre_s = tl.load(
+                DPRE_PTR + (bt * C_CH + offs_c[:, None]) * F_BINS + pos_y[None, :],
+                mask=in_y[None, :],
+                other=0.0,
+            )
+            wk = tl.load(DWW_PTR + offs_c * 5 + k)
+            dx_acc += dpre_s * wk[:, None]
+
+        tl.store(
+            dpart_base
+            + cc_idx[:, None] * part_c_stride
+            + offs_f[None, :] * 2
+            + ri_idx[:, None],
+            dx_acc,
+            mask=mask_f[None, :],
+        )
+
+    class _TritonSeamRefineFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            part: torch.Tensor,
+            dw_w: torch.Tensor,
+            dw_b: torch.Tensor,
+            pw_w: torch.Tensor,
+            pw_b: torch.Tensor,
+            add_diag_bias: bool,
+        ) -> torch.Tensor:
+            part_c = part.float().contiguous()
+            b, c_cplx, t, f_bins, _ = part_c.shape
+            c_ch = c_cplx * 2
+            dww_c = dw_w.float().reshape(c_ch, 5).contiguous()
+            dwb_c = dw_b.float().contiguous()
+            pww_c = pw_w.float().reshape(c_ch, c_ch).contiguous()
+            pwb_c = pw_b.float().contiguous()
+            out = torch.empty((b, c_cplx, f_bins, t, 2), device=part_c.device, dtype=torch.float32)
+            save_pre = (
+                part.requires_grad
+                or dw_w.requires_grad
+                or dw_b.requires_grad
+                or pw_w.requires_grad
+                or pw_b.requires_grad
+            )
+            pre = (
+                torch.empty((b * t, c_ch, f_bins), device=part_c.device, dtype=torch.float32)
+                if save_pre
+                else torch.empty(1, device=part_c.device, dtype=torch.float32)
+            )
+            block_f = 128
+            _triton_seam_refine_fwd_kernel[(b * t, triton.cdiv(f_bins, block_f))](
+                part_c,
+                dww_c,
+                dwb_c,
+                pww_c,
+                pwb_c,
+                out,
+                pre,
+                t,
+                f_bins,
+                C_CH=c_ch,
+                ADD_DIAG_BIAS=add_diag_bias,
+                SAVE_PRE=save_pre,
+                BLOCK_F=block_f,
+                num_warps=4,
+            )
+            ctx.save_for_backward(part_c, dww_c, pww_c, pre)
+            ctx.meta = (b, c_cplx, c_ch, t, f_bins, block_f, dw_w.shape, pw_w.shape)
+            return out
+
+        @staticmethod
+        def backward(ctx, d_out: torch.Tensor):
+            part_c, dww_c, pww_c, pre = ctx.saved_tensors
+            b, c_cplx, c_ch, t, f_bins, block_f, dww_shape, pww_shape = ctx.meta
+            do_c = d_out.float().contiguous()
+            n_slots = 64
+            d_pre = torch.empty_like(pre)
+            dpww_part = torch.zeros((n_slots, c_ch, c_ch), device=do_c.device, dtype=torch.float32)
+            dpwb_part = torch.zeros((n_slots, c_ch), device=do_c.device, dtype=torch.float32)
+            grid = (b * t, triton.cdiv(f_bins, block_f))
+            _triton_seam_refine_bwd_p1_kernel[grid](
+                do_c,
+                pre,
+                pww_c,
+                d_pre,
+                dpww_part,
+                dpwb_part,
+                t,
+                f_bins,
+                C_CH=c_ch,
+                BLOCK_F=block_f,
+                N_SLOTS=n_slots,
+                num_warps=4,
+            )
+            d_part = torch.empty_like(part_c)
+            ddww_part = torch.zeros((n_slots, c_ch, 5), device=do_c.device, dtype=torch.float32)
+            ddwb_part = torch.zeros((n_slots, c_ch), device=do_c.device, dtype=torch.float32)
+            _triton_seam_refine_bwd_p2_kernel[grid](
+                part_c,
+                do_c,
+                d_pre,
+                dww_c,
+                d_part,
+                ddww_part,
+                ddwb_part,
+                t,
+                f_bins,
+                C_CH=c_ch,
+                BLOCK_F=block_f,
+                N_SLOTS=n_slots,
+                num_warps=4,
+            )
+            return (
+                d_part,
+                ddww_part.sum(dim=0).reshape(dww_shape),
+                ddwb_part.sum(dim=0),
+                dpww_part.sum(dim=0).reshape(pww_shape),
+                dpwb_part.sum(dim=0),
+                None,
+            )
+
+    # -------------------------------------------------------------------------
+    # 10. Fused StemSeparator.estimate_specs (Frame Peak/RMS + 2x2 Complex
+    #     Mask-Mix + Residual + Hermitian Symmetry + Deadzone + Other Stem)
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_frame_rms_kernel(
+        MIX_RI_PTR,
+        RMS_PTR,
+        F_BINS,
+        T_FRAMES,
+        BLOCK_F: tl.constexpr,
+    ):
+        # MIX_RI: [B, 2, F, T, 2] -> RMS: [B, T]
+        bt = tl.program_id(0)
+        b = bt // T_FRAMES
+        t = bt % T_FRAMES
+        base = MIX_RI_PTR + b * (2 * F_BINS * T_FRAMES * 2) + t * 2
+        ch_stride = F_BINS * T_FRAMES * 2
+
+        peak = tl.zeros([], dtype=tl.float32)
+        for start_f in range(0, F_BINS, BLOCK_F):
+            offs_f = start_f + tl.arange(0, BLOCK_F)
+            mf = offs_f < F_BINS
+            f_off = offs_f * (T_FRAMES * 2)
+            r0 = tl.abs(tl.load(base + f_off, mask=mf, other=0.0))
+            i0 = tl.abs(tl.load(base + f_off + 1, mask=mf, other=0.0))
+            r1 = tl.abs(tl.load(base + ch_stride + f_off, mask=mf, other=0.0))
+            i1 = tl.abs(tl.load(base + ch_stride + f_off + 1, mask=mf, other=0.0))
+            p_blk = tl.max(tl.maximum(tl.maximum(r0, i0), tl.maximum(r1, i1)), axis=0)
+            peak = tl.maximum(peak, p_blk)
+
+        safe_peak = tl.maximum(peak, 1e-38).to(tl.float32)
+        sum_sq = tl.zeros([], dtype=tl.float32)
+        if peak > 0.0:
+            for start_f in range(0, F_BINS, BLOCK_F):
+                offs_f = start_f + tl.arange(0, BLOCK_F)
+                mf = offs_f < F_BINS
+                f_off = offs_f * (T_FRAMES * 2)
+                r0 = (tl.load(base + f_off, mask=mf, other=0.0) / safe_peak).to(tl.float32)
+                i0 = (tl.load(base + f_off + 1, mask=mf, other=0.0) / safe_peak).to(tl.float32)
+                r1 = (tl.load(base + ch_stride + f_off, mask=mf, other=0.0) / safe_peak).to(tl.float32)
+                i1 = (tl.load(base + ch_stride + f_off + 1, mask=mf, other=0.0) / safe_peak).to(tl.float32)
+                sum_sq += tl.sum(r0 * r0 + i0 * i0 + r1 * r1 + i1 * i1, axis=0)
+        rms = peak * tl.math.sqrt(sum_sq / (2.0 * F_BINS))
+        tl.store(RMS_PTR + bt, rms)
+
+    @triton.jit
+    def _triton_estimate_specs_fwd_kernel(
+        MIX_RI_PTR,
+        MASK_RI_PTR,
+        RES_RI_PTR,
+        RMS_PTR,
+        EST_RI_PTR,
+        F_BINS,
+        T_FRAMES,
+        DEADZONE,
+        USE_DEADZONE: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        # MIX_RI:  [B, 2, F, T, 2]
+        # MASK_RI: [B, 2, 2, F, T, 2]
+        # RES_RI:  [B, 2, F, T, 2]
+        # EST_RI:  [B, 2, 2, F, T, 2] (stem 0 = vocal, stem 1 = other)
+        bf = tl.program_id(0)
+        pid_t = tl.program_id(1)
+        b = bf // F_BINS
+        f = bf % F_BINS
+        offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        mt = offs_t < T_FRAMES
+
+        ft_stride = F_BINS * T_FRAMES * 2
+        row_off = f * (T_FRAMES * 2) + offs_t * 2
+        is_real_bin = (f == 0) | (f == F_BINS - 1)
+
+        mix_base = MIX_RI_PTR + b * (2 * ft_stride) + row_off
+        x0r = tl.load(mix_base + 0, mask=mt, other=0.0)
+        x0i = tl.load(mix_base + 1, mask=mt, other=0.0)
+        x1r = tl.load(mix_base + ft_stride + 0, mask=mt, other=0.0)
+        x1i = tl.load(mix_base + ft_stride + 1, mask=mt, other=0.0)
+
+        m_base = MASK_RI_PTR + b * (4 * ft_stride) + row_off
+        m00r = tl.load(m_base + 0 * ft_stride + 0, mask=mt, other=0.0)
+        m00i = tl.load(m_base + 0 * ft_stride + 1, mask=mt, other=0.0)
+        m01r = tl.load(m_base + 1 * ft_stride + 0, mask=mt, other=0.0)
+        m01i = tl.load(m_base + 1 * ft_stride + 1, mask=mt, other=0.0)
+        m10r = tl.load(m_base + 2 * ft_stride + 0, mask=mt, other=0.0)
+        m10i = tl.load(m_base + 2 * ft_stride + 1, mask=mt, other=0.0)
+        m11r = tl.load(m_base + 3 * ft_stride + 0, mask=mt, other=0.0)
+        m11i = tl.load(m_base + 3 * ft_stride + 1, mask=mt, other=0.0)
+
+        r_base = RES_RI_PTR + b * (2 * ft_stride) + row_off
+        r0r = tl.load(r_base + 0, mask=mt, other=0.0)
+        r0i = tl.load(r_base + 1, mask=mt, other=0.0)
+        r1r = tl.load(r_base + ft_stride + 0, mask=mt, other=0.0)
+        r1i = tl.load(r_base + ft_stride + 1, mask=mt, other=0.0)
+        rms = tl.load(RMS_PTR + b * T_FRAMES + offs_t, mask=mt, other=0.0)
+
+        v0r = (m00r * x0r - m00i * x0i) + (m01r * x1r - m01i * x1i) + r0r * rms
+        v0i = (m00r * x0i + m00i * x0r) + (m01r * x1i + m01i * x1r) + r0i * rms
+        v1r = (m10r * x0r - m10i * x0i) + (m11r * x1r - m11i * x1i) + r1r * rms
+        v1i = (m10r * x0i + m10i * x0r) + (m11r * x1i + m11i * x1r) + r1i * rms
+
+        if is_real_bin:
+            v0i = tl.zeros([BLOCK_T], dtype=tl.float32)
+            v1i = tl.zeros([BLOCK_T], dtype=tl.float32)
+
+        if USE_DEADZONE:
+            mag0 = tl.maximum(tl.math.sqrt(v0r * v0r + v0i * v0i), 1e-8)
+            mix0 = tl.math.sqrt(x0r * x0r + x0i * x0i)
+            g0 = tl.minimum(tl.maximum(mag0 - DEADZONE * mix0, 0.0) / mag0, 1.0)
+            v0r *= g0
+            v0i *= g0
+            mag1 = tl.maximum(tl.math.sqrt(v1r * v1r + v1i * v1i), 1e-8)
+            mix1 = tl.math.sqrt(x1r * x1r + x1i * x1i)
+            g1 = tl.minimum(tl.maximum(mag1 - DEADZONE * mix1, 0.0) / mag1, 1.0)
+            v1r *= g1
+            v1i *= g1
+
+        e_base = EST_RI_PTR + b * (4 * ft_stride) + row_off
+        tl.store(e_base + 0 * ft_stride + 0, v0r, mask=mt)
+        tl.store(e_base + 0 * ft_stride + 1, v0i, mask=mt)
+        tl.store(e_base + 1 * ft_stride + 0, v1r, mask=mt)
+        tl.store(e_base + 1 * ft_stride + 1, v1i, mask=mt)
+        tl.store(e_base + 2 * ft_stride + 0, x0r - v0r, mask=mt)
+        tl.store(e_base + 2 * ft_stride + 1, x0i - v0i, mask=mt)
+        tl.store(e_base + 3 * ft_stride + 0, x1r - v1r, mask=mt)
+        tl.store(e_base + 3 * ft_stride + 1, x1i - v1i, mask=mt)
+
+    @triton.jit
+    def _triton_estimate_specs_bwd_kernel(
+        MIX_RI_PTR,
+        RMS_PTR,
+        DEST_RI_PTR,
+        DMASK_RI_PTR,
+        DRES_RI_PTR,
+        F_BINS,
+        T_FRAMES,
+        BLOCK_T: tl.constexpr,
+    ):
+        bf = tl.program_id(0)
+        pid_t = tl.program_id(1)
+        b = bf // F_BINS
+        f = bf % F_BINS
+        offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        mt = offs_t < T_FRAMES
+
+        ft_stride = F_BINS * T_FRAMES * 2
+        row_off = f * (T_FRAMES * 2) + offs_t * 2
+        is_real_bin = (f == 0) | (f == F_BINS - 1)
+
+        e_base = DEST_RI_PTR + b * (4 * ft_stride) + row_off
+        g0r = tl.load(e_base + 0 * ft_stride + 0, mask=mt, other=0.0) - tl.load(
+            e_base + 2 * ft_stride + 0, mask=mt, other=0.0
+        )
+        g0i = tl.load(e_base + 0 * ft_stride + 1, mask=mt, other=0.0) - tl.load(
+            e_base + 2 * ft_stride + 1, mask=mt, other=0.0
+        )
+        g1r = tl.load(e_base + 1 * ft_stride + 0, mask=mt, other=0.0) - tl.load(
+            e_base + 3 * ft_stride + 0, mask=mt, other=0.0
+        )
+        g1i = tl.load(e_base + 1 * ft_stride + 1, mask=mt, other=0.0) - tl.load(
+            e_base + 3 * ft_stride + 1, mask=mt, other=0.0
+        )
+        if is_real_bin:
+            g0i = tl.zeros([BLOCK_T], dtype=tl.float32)
+            g1i = tl.zeros([BLOCK_T], dtype=tl.float32)
+
+        mix_base = MIX_RI_PTR + b * (2 * ft_stride) + row_off
+        x0r = tl.load(mix_base + 0, mask=mt, other=0.0)
+        x0i = tl.load(mix_base + 1, mask=mt, other=0.0)
+        x1r = tl.load(mix_base + ft_stride + 0, mask=mt, other=0.0)
+        x1i = tl.load(mix_base + ft_stride + 1, mask=mt, other=0.0)
+        rms = tl.load(RMS_PTR + b * T_FRAMES + offs_t, mask=mt, other=0.0)
+
+        # d_mask[co, ci] = g[co] * conj(x[ci])
+        dm_base = DMASK_RI_PTR + b * (4 * ft_stride) + row_off
+        tl.store(dm_base + 0 * ft_stride + 0, g0r * x0r + g0i * x0i, mask=mt)
+        tl.store(dm_base + 0 * ft_stride + 1, g0i * x0r - g0r * x0i, mask=mt)
+        tl.store(dm_base + 1 * ft_stride + 0, g0r * x1r + g0i * x1i, mask=mt)
+        tl.store(dm_base + 1 * ft_stride + 1, g0i * x1r - g0r * x1i, mask=mt)
+        tl.store(dm_base + 2 * ft_stride + 0, g1r * x0r + g1i * x0i, mask=mt)
+        tl.store(dm_base + 2 * ft_stride + 1, g1i * x0r - g1r * x0i, mask=mt)
+        tl.store(dm_base + 3 * ft_stride + 0, g1r * x1r + g1i * x1i, mask=mt)
+        tl.store(dm_base + 3 * ft_stride + 1, g1i * x1r - g1r * x1i, mask=mt)
+
+        dr_base = DRES_RI_PTR + b * (2 * ft_stride) + row_off
+        tl.store(dr_base + 0, g0r * rms, mask=mt)
+        tl.store(dr_base + 1, g0i * rms, mask=mt)
+        tl.store(dr_base + ft_stride + 0, g1r * rms, mask=mt)
+        tl.store(dr_base + ft_stride + 1, g1i * rms, mask=mt)
+
+    class _TritonEstimateSpecsFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            vocal_mask_ri: torch.Tensor,
+            vocal_res_ri: torch.Tensor,
+            mix_ri: torch.Tensor,
+            mask_deadzone: float,
+        ) -> torch.Tensor:
+            mask_c = vocal_mask_ri.float().contiguous()
+            res_c = vocal_res_ri.float().contiguous()
+            mix_c = mix_ri.float().contiguous()
+            b, _c, f_bins, t_frames, _ = mix_c.shape
+            frame_rms = torch.empty((b, t_frames), device=mix_c.device, dtype=torch.float32)
+            _triton_frame_rms_kernel[(b * t_frames,)](
+                mix_c, frame_rms, f_bins, t_frames, BLOCK_F=256, num_warps=4
+            )
+            est_ri = torch.empty(
+                (b, 2, 2, f_bins, t_frames, 2), device=mix_c.device, dtype=torch.float32
+            )
+            block_t = 128
+            _triton_estimate_specs_fwd_kernel[(b * f_bins, triton.cdiv(t_frames, block_t))](
+                mix_c,
+                mask_c,
+                res_c,
+                frame_rms,
+                est_ri,
+                f_bins,
+                t_frames,
+                float(mask_deadzone),
+                USE_DEADZONE=mask_deadzone > 0.0,
+                BLOCK_T=block_t,
+                num_warps=4,
+            )
+            ctx.save_for_backward(mix_c, frame_rms)
+            ctx.meta = (b, f_bins, t_frames, block_t)
+            return est_ri
+
+        @staticmethod
+        def backward(ctx, d_est_ri: torch.Tensor):
+            mix_c, frame_rms = ctx.saved_tensors
+            b, f_bins, t_frames, block_t = ctx.meta
+            de_c = d_est_ri.float().contiguous()
+            d_mask = torch.empty(
+                (b, 2, 2, f_bins, t_frames, 2), device=de_c.device, dtype=torch.float32
+            )
+            d_res = torch.empty(
+                (b, 2, f_bins, t_frames, 2), device=de_c.device, dtype=torch.float32
+            )
+            _triton_estimate_specs_bwd_kernel[(b * f_bins, triton.cdiv(t_frames, block_t))](
+                mix_c,
+                frame_rms,
+                de_c,
+                d_mask,
+                d_res,
+                f_bins,
+                t_frames,
+                BLOCK_T=block_t,
+                num_warps=4,
+            )
+            return d_mask, d_res, None, None
+
+    # -------------------------------------------------------------------------
+    # 11. Fused Loss Kernels: Mixture-Weighted Complex STFT MSE (6x/step),
+    #     Wave + Mid/Side MSE, and Multi-Tensor Fused Triton Prodigy Optimizer
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_stft_mse_p1_kernel(
+        MIX_RI_PTR,
+        MIX_POW_PTR,
+        MID_POW_PTR,
+        SIDE_POW_PTR,
+        F_BINS,
+        T_FRAMES,
+        COMPUTE_MS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile = tl.program_id(1)
+        ft = F_BINS * T_FRAMES
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        m = offs < ft
+        f_idx = offs // T_FRAMES
+        pw = tl.where((f_idx == 0) | (f_idx == F_BINS - 1), 0.5, 1.0)
+
+        base = MIX_RI_PTR + b * (2 * ft * 2)
+        lr = tl.load(base + offs * 2 + 0, mask=m, other=0.0)
+        li = tl.load(base + offs * 2 + 1, mask=m, other=0.0)
+        rr = tl.load(base + ft * 2 + offs * 2 + 0, mask=m, other=0.0)
+        ri = tl.load(base + ft * 2 + offs * 2 + 1, mask=m, other=0.0)
+
+        mp = (lr * lr + li * li + rr * rr + ri * ri) * pw
+        tl.atomic_add(MIX_POW_PTR + b, tl.sum(tl.where(m, mp, 0.0).to(tl.float64), axis=0))
+
+        if COMPUTE_MS:
+            mr = 0.5 * (lr + rr)
+            mi = 0.5 * (li + ri)
+            sr = 0.5 * (lr - rr)
+            si = 0.5 * (li - ri)
+            tl.atomic_add(
+                MID_POW_PTR + b,
+                tl.sum(tl.where(m, (mr * mr + mi * mi) * pw, 0.0).to(tl.float64), axis=0),
+            )
+            tl.atomic_add(
+                SIDE_POW_PTR + b,
+                tl.sum(tl.where(m, (sr * sr + si * si) * pw, 0.0).to(tl.float64), axis=0),
+            )
+
+    @triton.jit
+    def _triton_stft_mse_p2_kernel(
+        PRED_RI_PTR,
+        TARG_RI_PTR,
+        MIX_RI_PTR,
+        MIX_POW_PTR,
+        W_MIX_NORM_PTR,
+        UNIF_NUM_PTR,
+        PRECOND_NUM_PTR,
+        MS_MID_NUM_PTR,
+        MS_SIDE_NUM_PTR,
+        S_STEMS,
+        F_BINS,
+        T_FRAMES,
+        EXP_M1,
+        COMPUTE_MS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile = tl.program_id(1)
+        ft = F_BINS * T_FRAMES
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        m = offs < ft
+        f_idx = offs // T_FRAMES
+        pw = tl.where((f_idx == 0) | (f_idx == F_BINS - 1), 0.5, 1.0)
+
+        mix_power = tl.load(MIX_POW_PTR + b)
+        rel_floor = 1e-4 * mix_power
+
+        m_base = MIX_RI_PTR + b * (2 * ft * 2)
+        mlr = tl.load(m_base + offs * 2 + 0, mask=m, other=0.0)
+        mli = tl.load(m_base + offs * 2 + 1, mask=m, other=0.0)
+        mrr = tl.load(m_base + ft * 2 + offs * 2 + 0, mask=m, other=0.0)
+        mri = tl.load(m_base + ft * 2 + offs * 2 + 1, mask=m, other=0.0)
+
+        mix_sq_sum = mlr * mlr + mli * mli + mrr * mrr + mri * mri
+        bin_pow = 0.5 * mix_sq_sum
+        bin_w = tl.math.exp(EXP_M1 * tl.math.log(bin_pow + rel_floor))
+        tl.atomic_add(
+            W_MIX_NORM_PTR + b,
+            tl.sum(tl.where(m, bin_w * mix_sq_sum * pw, 0.0).to(tl.float64), axis=0),
+        )
+
+        unif_acc = tl.zeros([], dtype=tl.float64)
+        prec_acc = tl.zeros([], dtype=tl.float64)
+        mid_acc = tl.zeros([], dtype=tl.float64)
+        side_acc = tl.zeros([], dtype=tl.float64)
+
+        stem_stride = 2 * ft * 2
+        b_base = b * S_STEMS * stem_stride
+        for s in range(0, S_STEMS):
+            sb = b_base + s * stem_stride
+            dlr = tl.load(PRED_RI_PTR + sb + offs * 2 + 0, mask=m, other=0.0) - tl.load(
+                TARG_RI_PTR + sb + offs * 2 + 0, mask=m, other=0.0
+            )
+            dli = tl.load(PRED_RI_PTR + sb + offs * 2 + 1, mask=m, other=0.0) - tl.load(
+                TARG_RI_PTR + sb + offs * 2 + 1, mask=m, other=0.0
+            )
+            drr = tl.load(
+                PRED_RI_PTR + sb + ft * 2 + offs * 2 + 0, mask=m, other=0.0
+            ) - tl.load(TARG_RI_PTR + sb + ft * 2 + offs * 2 + 0, mask=m, other=0.0)
+            dri = tl.load(
+                PRED_RI_PTR + sb + ft * 2 + offs * 2 + 1, mask=m, other=0.0
+            ) - tl.load(TARG_RI_PTR + sb + ft * 2 + offs * 2 + 1, mask=m, other=0.0)
+
+            dsq = (dlr * dlr + dli * dli + drr * drr + dri * dri) * pw
+            unif_acc += tl.sum(tl.where(m, dsq, 0.0).to(tl.float64), axis=0)
+            prec_acc += tl.sum(tl.where(m, bin_w * dsq, 0.0).to(tl.float64), axis=0)
+            if COMPUTE_MS:
+                dmr = 0.5 * (dlr + drr)
+                dmi = 0.5 * (dli + dri)
+                dsr = 0.5 * (dlr - drr)
+                dsi = 0.5 * (dli - dri)
+                mid_acc += tl.sum(
+                    tl.where(m, (dmr * dmr + dmi * dmi) * pw, 0.0).to(tl.float64), axis=0
+                )
+                side_acc += tl.sum(
+                    tl.where(m, (dsr * dsr + dsi * dsi) * pw, 0.0).to(tl.float64), axis=0
+                )
+
+        tl.atomic_add(UNIF_NUM_PTR + b, unif_acc)
+        tl.atomic_add(PRECOND_NUM_PTR + b, prec_acc)
+        if COMPUTE_MS:
+            tl.atomic_add(MS_MID_NUM_PTR + b, mid_acc)
+            tl.atomic_add(MS_SIDE_NUM_PTR + b, side_acc)
+
+    @triton.jit
+    def _triton_stft_mse_bwd_kernel(
+        PRED_RI_PTR,
+        TARG_RI_PTR,
+        MIX_RI_PTR,
+        MIX_POW_PTR,
+        W_MIX_NORM_PTR,
+        MID_DENOM_PTR,
+        SIDE_DENOM_PTR,
+        DPRED_RI_PTR,
+        GRAD_OUT_PTR,
+        B,
+        S_STEMS,
+        F_BINS,
+        T_FRAMES,
+        EXP_M1,
+        W_UNIF,
+        W_PRECOND,
+        W_MS,
+        COMPUTE_MS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile = tl.program_id(1)
+        ft = F_BINS * T_FRAMES
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        m = offs < ft
+        f_idx = offs // T_FRAMES
+        pw = tl.where((f_idx == 0) | (f_idx == F_BINS - 1), 0.5, 1.0)
+        grad_out = tl.load(GRAD_OUT_PTR).to(tl.float32)
+
+        mix_power = tl.load(MIX_POW_PTR + b)
+        w_mix_norm = tl.load(W_MIX_NORM_PTR + b)
+        rel_floor = 1e-4 * mix_power
+
+        m_base = MIX_RI_PTR + b * (2 * ft * 2)
+        mlr = tl.load(m_base + offs * 2 + 0, mask=m, other=0.0)
+        mli = tl.load(m_base + offs * 2 + 1, mask=m, other=0.0)
+        mrr = tl.load(m_base + ft * 2 + offs * 2 + 0, mask=m, other=0.0)
+        mri = tl.load(m_base + ft * 2 + offs * 2 + 1, mask=m, other=0.0)
+        bin_pow = 0.5 * (mlr * mlr + mli * mli + mrr * mrr + mri * mri)
+        bin_w = tl.math.exp(EXP_M1 * tl.math.log(bin_pow + rel_floor))
+
+        inv_bs2ft = 1.0 / (B * S_STEMS * 2.0 * ft)
+        inv_bsft = 1.0 / (B * S_STEMS * ft)
+        c_up = (
+            grad_out
+            * pw
+            * (2.0 * W_UNIF * inv_bs2ft / mix_power + 2.0 * W_PRECOND * inv_bs2ft * bin_w / w_mix_norm)
+        )
+        if COMPUTE_MS:
+            mid_d = tl.load(MID_DENOM_PTR + b)
+            side_d = tl.load(SIDE_DENOM_PTR + b)
+            c_m = grad_out * pw * (0.5 * W_MS * inv_bsft / mid_d)
+            c_s = grad_out * pw * (0.5 * W_MS * inv_bsft / side_d)
+
+        stem_stride = 2 * ft * 2
+        b_base = b * S_STEMS * stem_stride
+        for s in range(0, S_STEMS):
+            sb = b_base + s * stem_stride
+            dlr = tl.load(PRED_RI_PTR + sb + offs * 2 + 0, mask=m, other=0.0) - tl.load(
+                TARG_RI_PTR + sb + offs * 2 + 0, mask=m, other=0.0
+            )
+            dli = tl.load(PRED_RI_PTR + sb + offs * 2 + 1, mask=m, other=0.0) - tl.load(
+                TARG_RI_PTR + sb + offs * 2 + 1, mask=m, other=0.0
+            )
+            drr = tl.load(
+                PRED_RI_PTR + sb + ft * 2 + offs * 2 + 0, mask=m, other=0.0
+            ) - tl.load(TARG_RI_PTR + sb + ft * 2 + offs * 2 + 0, mask=m, other=0.0)
+            dri = tl.load(
+                PRED_RI_PTR + sb + ft * 2 + offs * 2 + 1, mask=m, other=0.0
+            ) - tl.load(TARG_RI_PTR + sb + ft * 2 + offs * 2 + 1, mask=m, other=0.0)
+
+            glr = c_up * dlr
+            gli = c_up * dli
+            grr = c_up * drr
+            gri = c_up * dri
+            if COMPUTE_MS:
+                dmr = 0.5 * (dlr + drr)
+                dmi = 0.5 * (dli + dri)
+                dsr = 0.5 * (dlr - drr)
+                dsi = 0.5 * (dli - dri)
+                glr += c_m * dmr + c_s * dsr
+                gli += c_m * dmi + c_s * dsi
+                grr += c_m * dmr - c_s * dsr
+                gri += c_m * dmi - c_s * dsi
+
+            tl.store(DPRED_RI_PTR + sb + offs * 2 + 0, glr, mask=m)
+            tl.store(DPRED_RI_PTR + sb + offs * 2 + 1, gli, mask=m)
+            tl.store(DPRED_RI_PTR + sb + ft * 2 + offs * 2 + 0, grr, mask=m)
+            tl.store(DPRED_RI_PTR + sb + ft * 2 + offs * 2 + 1, gri, mask=m)
+
+    class _TritonMixtureWeightedComplexSTFTMSEFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            pred_spec: torch.Tensor,
+            target_spec: torch.Tensor,
+            mixture_spec: torch.Tensor,
+            compress_exp: float,
+            w_precond: float,
+            w_ms: float,
+        ) -> torch.Tensor:
+            pred_ri = torch.view_as_real(pred_spec.to(torch.complex64).contiguous())
+            targ_ri = torch.view_as_real(target_spec.to(torch.complex64).contiguous())
+            mix_ri = torch.view_as_real(mixture_spec.detach().to(torch.complex64).contiguous())
+            b, s_stems, _c, f_bins, t_frames, _ = pred_ri.shape
+            ft = f_bins * t_frames
+            block = 512
+            num_tiles = triton.cdiv(ft, block)
+            compute_ms = w_ms > 0.0
+
+            mix_pow_acc = torch.zeros((b,), device=pred_ri.device, dtype=torch.float64)
+            mid_pow_acc = torch.zeros((b,), device=pred_ri.device, dtype=torch.float64)
+            side_pow_acc = torch.zeros((b,), device=pred_ri.device, dtype=torch.float64)
+            _triton_stft_mse_p1_kernel[(b, num_tiles)](
+                mix_ri,
+                mix_pow_acc,
+                mid_pow_acc,
+                side_pow_acc,
+                f_bins,
+                t_frames,
+                COMPUTE_MS=compute_ms,
+                BLOCK=block,
+                num_warps=4,
+            )
+            mix_power = (mix_pow_acc / float(2 * ft)).float().clamp_min(1e-24)
+            mid_denom = (
+                torch.maximum((mid_pow_acc / float(ft)).float(), 0.05 * mix_power).clamp_min(1e-24)
+                if compute_ms
+                else torch.ones((b,), device=pred_ri.device, dtype=torch.float32)
+            )
+            side_denom = (
+                torch.maximum((side_pow_acc / float(ft)).float(), 0.05 * mix_power).clamp_min(1e-24)
+                if compute_ms
+                else torch.ones((b,), device=pred_ri.device, dtype=torch.float32)
+            )
+
+            w_mix_acc = torch.zeros((b,), device=pred_ri.device, dtype=torch.float64)
+            unif_acc = torch.zeros((b,), device=pred_ri.device, dtype=torch.float64)
+            prec_acc = torch.zeros((b,), device=pred_ri.device, dtype=torch.float64)
+            ms_mid_acc = torch.zeros((b,), device=pred_ri.device, dtype=torch.float64)
+            ms_side_acc = torch.zeros((b,), device=pred_ri.device, dtype=torch.float64)
+            exp_m1 = float(compress_exp - 1.0)
+            _triton_stft_mse_p2_kernel[(b, num_tiles)](
+                pred_ri,
+                targ_ri,
+                mix_ri,
+                mix_power,
+                w_mix_acc,
+                unif_acc,
+                prec_acc,
+                ms_mid_acc,
+                ms_side_acc,
+                s_stems,
+                f_bins,
+                t_frames,
+                exp_m1,
+                COMPUTE_MS=compute_ms,
+                BLOCK=block,
+                num_warps=4,
+            )
+            w_mix_norm = (w_mix_acc / float(2 * ft)).float().clamp_min(1e-24)
+            unif_mse = ((unif_acc / float(s_stems * 2 * ft)).float() / mix_power).mean()
+            precond_mse = ((prec_acc / float(s_stems * 2 * ft)).float() / w_mix_norm).mean()
+            if compute_ms:
+                w_unif = 1.0 - w_precond - w_ms
+                ms_mid_mse = ((ms_mid_acc / float(s_stems * ft)).float() / mid_denom).mean()
+                ms_side_mse = ((ms_side_acc / float(s_stems * ft)).float() / side_denom).mean()
+                loss = w_unif * unif_mse + w_precond * precond_mse + w_ms * 0.5 * (ms_mid_mse + ms_side_mse)
+            else:
+                w_unif = 1.0 - w_precond
+                loss = w_unif * unif_mse + w_precond * precond_mse
+
+            ctx.save_for_backward(
+                pred_ri, targ_ri, mix_ri, mix_power, w_mix_norm, mid_denom, side_denom
+            )
+            ctx.meta = (b, s_stems, f_bins, t_frames, block, exp_m1, w_unif, w_precond, w_ms, compute_ms)
+            return loss
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor):
+            pred_ri, targ_ri, mix_ri, mix_power, w_mix_norm, mid_denom, side_denom = (
+                ctx.saved_tensors
+            )
+            b, s_stems, f_bins, t_frames, block, exp_m1, w_unif, w_precond, w_ms, compute_ms = (
+                ctx.meta
+            )
+            dpred_ri = torch.empty_like(pred_ri)
+            ft = f_bins * t_frames
+            grad_out_t = grad_out.float().contiguous()
+            _triton_stft_mse_bwd_kernel[(b, triton.cdiv(ft, block))](
+                pred_ri,
+                targ_ri,
+                mix_ri,
+                mix_power,
+                w_mix_norm,
+                mid_denom,
+                side_denom,
+                dpred_ri,
+                grad_out_t,
+                b,
+                s_stems,
+                f_bins,
+                t_frames,
+                exp_m1,
+                w_unif,
+                w_precond,
+                w_ms,
+                COMPUTE_MS=compute_ms,
+                BLOCK=block,
+                num_warps=4,
+            )
+            return torch.view_as_complex(dpred_ri), None, None, None, None, None
+
+    @triton.jit
+    def _triton_wave_midside_fwd_kernel(
+        PRED_PTR,
+        TARG_PTR,
+        WAVE_ACC_PTR,
+        MID_ACC_PTR,
+        SIDE_ACC_PTR,
+        S_STEMS,
+        N_SAMPLES,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile = tl.program_id(1)
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        m = offs < N_SAMPLES
+
+        w_acc = tl.zeros([], dtype=tl.float64)
+        m_acc = tl.zeros([], dtype=tl.float64)
+        s_acc = tl.zeros([], dtype=tl.float64)
+        stem_stride = 2 * N_SAMPLES
+        b_base = b * S_STEMS * stem_stride
+        for s in range(0, S_STEMS):
+            sb = b_base + s * stem_stride
+            dl = tl.load(PRED_PTR + sb + offs, mask=m, other=0.0) - tl.load(
+                TARG_PTR + sb + offs, mask=m, other=0.0
+            )
+            dr = tl.load(PRED_PTR + sb + N_SAMPLES + offs, mask=m, other=0.0) - tl.load(
+                TARG_PTR + sb + N_SAMPLES + offs, mask=m, other=0.0
+            )
+            w_acc += tl.sum(tl.where(m, dl * dl + dr * dr, 0.0).to(tl.float64), axis=0)
+            dm = 0.5 * (dl + dr)
+            ds = 0.5 * (dl - dr)
+            m_acc += tl.sum(tl.where(m, dm * dm, 0.0).to(tl.float64), axis=0)
+            s_acc += tl.sum(tl.where(m, ds * ds, 0.0).to(tl.float64), axis=0)
+        tl.atomic_add(WAVE_ACC_PTR + b, w_acc)
+        tl.atomic_add(MID_ACC_PTR + b, m_acc)
+        tl.atomic_add(SIDE_ACC_PTR + b, s_acc)
+
+    @triton.jit
+    def _triton_wave_midside_bwd_kernel(
+        PRED_PTR,
+        TARG_PTR,
+        MIX_POW_PTR,
+        MID_ANC_PTR,
+        SIDE_ANC_PTR,
+        DPRED_PTR,
+        G_WAVE_PTR,
+        G_MS_PTR,
+        B,
+        S_STEMS,
+        N_SAMPLES,
+        BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        tile = tl.program_id(1)
+        offs = tile * BLOCK + tl.arange(0, BLOCK)
+        m = offs < N_SAMPLES
+
+        mp = tl.load(MIX_POW_PTR + b)
+        ma = tl.load(MID_ANC_PTR + b)
+        sa = tl.load(SIDE_ANC_PTR + b)
+        g_wave = tl.load(G_WAVE_PTR).to(tl.float32)
+        g_ms = tl.load(G_MS_PTR).to(tl.float32)
+        cw = (2.0 * g_wave) / (B * S_STEMS * 2.0 * N_SAMPLES * mp)
+        cm = (0.5 * g_ms) / (B * S_STEMS * N_SAMPLES * ma)
+        cs = (0.5 * g_ms) / (B * S_STEMS * N_SAMPLES * sa)
+
+        stem_stride = 2 * N_SAMPLES
+        b_base = b * S_STEMS * stem_stride
+        for s in range(0, S_STEMS):
+            sb = b_base + s * stem_stride
+            dl = tl.load(PRED_PTR + sb + offs, mask=m, other=0.0) - tl.load(
+                TARG_PTR + sb + offs, mask=m, other=0.0
+            )
+            dr = tl.load(PRED_PTR + sb + N_SAMPLES + offs, mask=m, other=0.0) - tl.load(
+                TARG_PTR + sb + N_SAMPLES + offs, mask=m, other=0.0
+            )
+            dm = 0.5 * (dl + dr)
+            ds = 0.5 * (dl - dr)
+            tl.store(DPRED_PTR + sb + offs, cw * dl + cm * dm + cs * ds, mask=m)
+            tl.store(DPRED_PTR + sb + N_SAMPLES + offs, cw * dr + cm * dm - cs * ds, mask=m)
+
+    class _TritonWaveMidSideMSEFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx,
+            pred_audio: torch.Tensor,
+            target_audio: torch.Tensor,
+            mix_power: torch.Tensor,
+            mid_anchor: torch.Tensor,
+            side_anchor: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            pred_c = pred_audio.float().contiguous()
+            targ_c = target_audio.float().contiguous()
+            b, s_stems, _c, n_samples = pred_c.shape
+            mp = mix_power.float().detach().clamp_min(1e-24).contiguous()
+            ma = mid_anchor.float().detach().clamp_min(1e-24).contiguous()
+            sa = side_anchor.float().detach().clamp_min(1e-24).contiguous()
+
+            wave_acc = torch.zeros((b,), device=pred_c.device, dtype=torch.float64)
+            mid_acc = torch.zeros((b,), device=pred_c.device, dtype=torch.float64)
+            side_acc = torch.zeros((b,), device=pred_c.device, dtype=torch.float64)
+            block = 1024
+            _triton_wave_midside_fwd_kernel[(b, triton.cdiv(n_samples, block))](
+                pred_c, targ_c, wave_acc, mid_acc, side_acc, s_stems, n_samples, BLOCK=block, num_warps=4
+            )
+            wave_loss = ((wave_acc / float(s_stems * 2 * n_samples)).float() / mp).mean()
+            mid_mse = ((mid_acc / float(s_stems * n_samples)).float() / ma).mean()
+            side_mse = ((side_acc / float(s_stems * n_samples)).float() / sa).mean()
+            midside_loss = 0.5 * (mid_mse + side_mse)
+            ctx.save_for_backward(pred_c, targ_c, mp, ma, sa)
+            ctx.meta = (b, s_stems, n_samples, block)
+            return wave_loss, midside_loss
+
+        @staticmethod
+        def backward(ctx, g_wave: torch.Tensor, g_ms: torch.Tensor):
+            pred_c, targ_c, mp, ma, sa = ctx.saved_tensors
+            b, s_stems, n_samples, block = ctx.meta
+            dpred = torch.empty_like(pred_c)
+            gw_t = (
+                g_wave.float().contiguous()
+                if g_wave is not None
+                else pred_c.new_zeros(())
+            )
+            gms_t = (
+                g_ms.float().contiguous()
+                if g_ms is not None
+                else pred_c.new_zeros(())
+            )
+            _triton_wave_midside_bwd_kernel[(b, triton.cdiv(n_samples, block))](
+                pred_c, targ_c, mp, ma, sa, dpred, gw_t, gms_t, b, s_stems, n_samples, BLOCK=block, num_warps=4
+            )
+            return dpred, None, None, None, None
+
+    # -------------------------------------------------------------------------
+    # Multi-Tensor Fused Triton Prodigy Optimizer Kernels (2 launches total!)
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _triton_prodigy_pass1_kernel(
+        P_PTRS,
+        G_PTRS,
+        M_PTRS,
+        V_PTRS,
+        S_PTRS,
+        P0_PTRS,
+        N_ELEMS,
+        P0_IS_ZERO,
+        DECAYS,
+        LR_ACTIVE,
+        CHUNK_TIDX,
+        CHUNK_OFF,
+        STATS_PTR,
+        BETA1,
+        BETA2,
+        BETA3,
+        D_OLD,
+        D_ALPHA_M,
+        D_ALPHA_V,
+        S_ALPHA,
+        DECOUPLE: tl.constexpr,
+        USE_BETA1: tl.constexpr,
+        SLICE_P: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        cid = tl.program_id(0)
+        t_idx = tl.load(CHUNK_TIDX + cid)
+        off = tl.load(CHUNK_OFF + cid)
+        n = tl.load(N_ELEMS + t_idx)
+        offs = off + tl.arange(0, BLOCK)
+        mask = offs < n
+
+        p_ptr = tl.load(P_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+        g_ptr = tl.load(G_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+        v_ptr = tl.load(V_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+        s_ptr = tl.load(S_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+
+        p = tl.load(p_ptr + offs, mask=mask, other=0.0)
+        g = tl.load(g_ptr + offs, mask=mask, other=0.0)
+
+        decay = tl.load(DECAYS + t_idx)
+        if not DECOUPLE:
+            if decay != 0.0:
+                g = g + decay * p
+                tl.store(g_ptr + offs, g, mask=mask)
+
+        active = tl.load(LR_ACTIVE + t_idx) != 0
+        if active:
+            if USE_BETA1:
+                m_ptr = tl.load(M_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+                m_val = tl.load(m_ptr + offs, mask=mask, other=0.0)
+                m_val = m_val * BETA1 + g * D_ALPHA_M
+                tl.store(m_ptr + offs, m_val, mask=mask)
+
+            v_val = tl.load(v_ptr + offs, mask=mask, other=0.0)
+            v_val = v_val * BETA2 + (g * g) * D_ALPHA_V
+            tl.store(v_ptr + offs, v_val, mask=mask)
+
+            p0_zero = tl.load(P0_IS_ZERO + t_idx) != 0
+            if SLICE_P == 1:
+                if p0_zero:
+                    p0 = tl.zeros([BLOCK], dtype=tl.float32)
+                else:
+                    p0_ptr = tl.load(P0_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+                    p0 = tl.load(p0_ptr + offs, mask=mask, other=0.0)
+                dot_blk = tl.sum(tl.where(mask, g * (p0 - p), 0.0).to(tl.float64), axis=0)
+                s_val = tl.load(s_ptr + offs, mask=mask, other=0.0)
+                s_val = s_val * BETA3 + g * S_ALPHA
+                tl.store(s_ptr + offs, s_val, mask=mask)
+                abs_blk = tl.sum(tl.where(mask, tl.abs(s_val), 0.0).to(tl.float64), axis=0)
+            else:
+                smask = mask & ((offs % SLICE_P) == 0)
+                s_offs = offs // SLICE_P
+                if p0_zero:
+                    p0 = tl.zeros([BLOCK], dtype=tl.float32)
+                else:
+                    p0_ptr = tl.load(P0_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+                    p0 = tl.load(p0_ptr + s_offs, mask=smask, other=0.0)
+                dot_blk = tl.sum(tl.where(smask, g * (p0 - p), 0.0).to(tl.float64), axis=0)
+                s_val = tl.load(s_ptr + s_offs, mask=smask, other=0.0)
+                s_val = s_val * BETA3 + g * S_ALPHA
+                tl.store(s_ptr + s_offs, s_val, mask=smask)
+                abs_blk = tl.sum(tl.where(smask, tl.abs(s_val), 0.0).to(tl.float64), axis=0)
+
+            tl.atomic_add(STATS_PTR + 0, dot_blk)
+            tl.atomic_add(STATS_PTR + 1, abs_blk)
+
+    @triton.jit
+    def _triton_prodigy_pass2_kernel(
+        P_PTRS,
+        G_PTRS,
+        M_PTRS,
+        V_PTRS,
+        N_ELEMS,
+        DECAYS,
+        EPS_ARR,
+        CHUNK_TIDX,
+        CHUNK_OFF,
+        D_NEW,
+        DLR,
+        DECOUPLE: tl.constexpr,
+        USE_BETA1: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        cid = tl.program_id(0)
+        t_idx = tl.load(CHUNK_TIDX + cid)
+        off = tl.load(CHUNK_OFF + cid)
+        n = tl.load(N_ELEMS + t_idx)
+        offs = off + tl.arange(0, BLOCK)
+        mask = offs < n
+
+        p_ptr = tl.load(P_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+        v_ptr = tl.load(V_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+        p = tl.load(p_ptr + offs, mask=mask, other=0.0)
+        v = tl.load(v_ptr + offs, mask=mask, other=0.0)
+        eps = tl.load(EPS_ARR + t_idx)
+        denom = tl.math.sqrt(v) + D_NEW * eps
+
+        if DECOUPLE:
+            decay = tl.load(DECAYS + t_idx)
+            if decay != 0.0:
+                p = p + p * (-decay * DLR)
+
+        if USE_BETA1:
+            m_ptr = tl.load(M_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+            m_val = tl.load(m_ptr + offs, mask=mask, other=0.0)
+            p = p - DLR * (m_val / denom)
+        else:
+            g_ptr = tl.load(G_PTRS + t_idx).to(tl.pointer_type(tl.float32))
+            g_val = tl.load(g_ptr + offs, mask=mask, other=0.0)
+            p = p - (DLR * D_NEW) * (g_val / denom)
+
+        tl.store(p_ptr + offs, p, mask=mask)
+
+
+# High-level dispatch wrappers (Triton when enabled on CUDA, exact PyTorch fallback otherwise)
+def triton_rms_norm(
+    x: torch.Tensor,
+    norm: nn.RMSNorm,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    target_dtype = out_dtype if out_dtype is not None else torch.promote_types(x.dtype, norm.weight.dtype)
+    if _triton_enabled(x) and x.shape[-1] <= 4096:
+        eps = _rms_norm_eps(x.dtype, norm.weight.dtype, norm.eps)
+        return _TritonRMSNormFn.apply(x, norm.weight, eps, target_dtype)
+    y = norm(x)
+    return y.to(dtype=target_dtype) if out_dtype is not None and y.dtype != target_dtype else y
+
+
+def triton_pass_rms_norm(
+    x: torch.Tensor,
+    norm: nn.RMSNorm,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    target_dtype = out_dtype if out_dtype is not None else torch.promote_types(x.dtype, norm.weight.dtype)
+    if _triton_enabled(x) and x.shape[-1] <= 4096:
+        eps = _rms_norm_eps(x.dtype, norm.weight.dtype, norm.eps)
+        return _TritonPassRMSNormFn.apply(x, norm.weight, eps, target_dtype)
+    y = norm(x)
+    if out_dtype is not None and y.dtype != target_dtype:
+        y = y.to(dtype=target_dtype)
+    return x, y
+
+
+def triton_add_rms_norm(
+    x: torch.Tensor,
+    delta: torch.Tensor,
+    norm: nn.RMSNorm,
+    out_dtype: torch.dtype | None = None,
+    keep: torch.Tensor | float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    target_dtype = out_dtype if out_dtype is not None else torch.promote_types(x.dtype, norm.weight.dtype)
+    if _triton_enabled(x) and x.shape[-1] <= 4096:
+        eps = _rms_norm_eps(x.dtype, norm.weight.dtype, norm.eps)
+        return _TritonAddRMSNormFn.apply(x, delta, norm.weight, eps, target_dtype, keep)
+    x_mid = x + delta
+    y = norm(x_mid)
+    if out_dtype is not None and y.dtype != target_dtype:
+        y = y.to(dtype=target_dtype)
+    if keep is None:
+        return x_mid, y
+    if isinstance(keep, torch.Tensor):
+        keep_b = keep.reshape(-1, 1, 1, 1)
+        b_sz = keep_b.shape[0]
+        x4 = x.reshape(b_sz, -1, x.shape[-2], x.shape[-1])
+        d4 = delta.reshape_as(x4)
+        return (x4 + d4 * keep_b).reshape_as(x_mid), y
+    return x + delta * keep, y
+
+
+def triton_swiglu(x: torch.Tensor) -> torch.Tensor:
+    if _triton_enabled(x):
+        return _TritonGatedActFn.apply(x, False)
+    gate, val = x.chunk(2, dim=-1)
+    return F.silu(gate) * val
+
+
+def triton_geglu(x: torch.Tensor) -> torch.Tensor:
+    if _triton_enabled(x):
+        return _TritonGatedActFn.apply(x, True)
+    gate, val = x.chunk(2, dim=-1)
+    return F.gelu(gate) * val
+
+
+def triton_mixed_add(x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+    if _triton_enabled(x) and x.shape[-1] <= 4096:
+        return _TritonMixedAddFn.apply(x, delta)
+    return x + delta
+
+
+def triton_scaled_add(
+    x: torch.Tensor,
+    delta: torch.Tensor,
+    keep: torch.Tensor | float | None = None,
+) -> torch.Tensor:
+    if _triton_enabled(x) and x.shape[-1] <= 4096:
+        return _TritonScaledAddFn.apply(x, delta, keep)
+    if keep is None:
+        return x + delta
+    if isinstance(keep, torch.Tensor):
+        keep_b = keep.reshape(-1, 1, 1, 1)
+        b_sz = keep_b.shape[0]
+        x4 = x.reshape(b_sz, -1, x.shape[-2], x.shape[-1])
+        d4 = delta.reshape_as(x4)
+        return (x4 + d4 * keep_b).reshape_as(x)
+    return x + delta * keep
+
+
+def triton_drop_path_merge(
+    h: torch.Tensor,
+    out: torch.Tensor,
+    keep: torch.Tensor | float,
+    permute_out: bool = False,
+) -> torch.Tensor:
+    if _triton_enabled(h) and h.shape[-1] <= 4096:
+        return _TritonDropPathMergeFn.apply(h, out, keep, permute_out)
+    if permute_out:
+        out = out.permute(0, 2, 1, 3)
+    return h + (out - h) * keep
+
+
+def triton_dwconv1d_cl(
+    x: torch.Tensor,
+    conv: nn.Conv1d,
+    frame_mask: torch.Tensor | None = None,
+    apply_silu: bool = False,
+    residual: bool = False,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    target_dtype = out_dtype if out_dtype is not None else x.dtype
+    if (
+        _triton_enabled(x)
+        and conv.groups == conv.in_channels == conv.out_channels
+        and conv.stride == (1,)
+        and conv.dilation == (1,)
+        and conv.bias is not None
+        and conv.kernel_size[0] % 2 == 1
+        and conv.padding[0] == conv.kernel_size[0] // 2
+    ):
+        return _TritonDWConv1dCLFn.apply(
+            x, conv.weight, conv.bias, frame_mask, apply_silu, residual, target_dtype
+        )
+    conv_in = x * frame_mask.to(dtype=x.dtype).unsqueeze(-1) if frame_mask is not None else x
+    h = conv(conv_in.transpose(1, 2)).transpose(1, 2)
+    if apply_silu:
+        h = F.silu(h)
+    if residual:
+        h = x + h
+    return h
+
+
 class RotaryEmbedding(nn.Module):
     def __init__(self, head_dim: int, base: float = 10_000.0):
         super().__init__()
@@ -384,6 +5746,14 @@ class RotaryEmbedding(nn.Module):
             self._sin_cached = sin
             self._cached_len = seq_len
         return cos, sin
+
+    def _get_cos_sin_2d(
+        self,
+        seq_len: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cos, sin = self._get_cos_sin(seq_len, device, torch.float32)
+        return cos[0, 0].contiguous(), sin[0, 0].contiguous()
 
     def forward(
         self,
@@ -442,11 +5812,73 @@ class GatedRoPEBlock(nn.Module):
         self,
         x: torch.Tensor,
         key_mask: torch.Tensor | None = None,
+        drop_keep: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
         """`key_mask`: optional `[batch_eff, seq_len]` (1 = real token). Padded tokens are
         excluded as attention keys; their own outputs are unspecified."""
         batch_eff, seq_len, dim = x.shape
 
+        if _triton_enabled(x) and dim <= 4096:
+            compute_dtype = _autocast_compute_dtype(x)
+            x_pass, h = triton_pass_rms_norm(x, self.attn_norm, out_dtype=compute_dtype)
+            qkvg = self.qkvg_proj(h)
+            cos_2d, sin_2d = self.rope._get_cos_sin_2d(seq_len, qkvg.device)
+            attn_p = self.dropout if self.training else 0.0
+            qk_eps = _rms_norm_eps(qkvg.dtype, self.q_norm.weight.dtype, self.q_norm.eps)
+
+            if (
+                attn_p == 0.0
+                and qkvg.dtype in (torch.bfloat16, torch.float16)
+                and self.head_dim in (32, 64)
+            ):
+                attn = _TritonMegaGatedRoPEAttnFn.apply(
+                    qkvg,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    cos_2d,
+                    sin_2d,
+                    key_mask,
+                    self.num_heads,
+                    qk_eps,
+                )
+            else:
+                q, k, v, attn_gate = _TritonQKVGPrepFn.apply(
+                    qkvg,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    cos_2d,
+                    sin_2d,
+                    self.num_heads,
+                    qk_eps,
+                    compute_dtype,
+                )
+                attn_mask = (
+                    key_mask.to(dtype=torch.bool)[:, None, None, :]
+                    if key_mask is not None
+                    else None
+                )
+                attn_raw = F.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    attn_mask=attn_mask,
+                    dropout_p=attn_p,
+                )
+                attn = _TritonAttnTransposeGateFn.apply(attn_raw, attn_gate)
+
+            attn_delta = self.drop(self.attn_out(attn))
+            x_kept, h = triton_add_rms_norm(
+                x_pass,
+                attn_delta,
+                self.ffn_norm,
+                out_dtype=compute_dtype,
+                keep=drop_keep,
+            )
+            ffn = triton_swiglu(self.ffn_in(h))
+            ffn_delta = self.drop(self.ffn_out(self.drop(ffn)))
+            return triton_scaled_add(x_kept, ffn_delta, drop_keep)
+
+        x_orig = x if drop_keep is not None else None
         h = self.attn_norm(x)
         q, k, v, attn_gate = self.qkvg_proj(h).chunk(4, dim=-1)
         q = self.q_norm(
@@ -479,6 +5911,16 @@ class GatedRoPEBlock(nn.Module):
         ffn_gate, ffn_val = self.ffn_in(h).chunk(2, dim=-1)
         ffn = F.silu(ffn_gate) * ffn_val
         x = x + self.drop(self.ffn_out(self.drop(ffn)))
+        if x_orig is not None:
+            if isinstance(drop_keep, torch.Tensor) and drop_keep.ndim > x.ndim:
+                bsz = drop_keep.shape[0]
+                keep_v = drop_keep.reshape(bsz, 1, 1, 1)
+                x = (
+                    x_orig.reshape(bsz, -1, seq_len, dim)
+                    + (x - x_orig).reshape(bsz, -1, seq_len, dim) * keep_v
+                ).reshape_as(x)
+            else:
+                x = x_orig + (x - x_orig) * drop_keep
         return x
 
 
@@ -527,6 +5969,24 @@ class ConvNeXtV2TemporalMixer(nn.Module):
         """`frame_mask`: optional `[B * bands, frames]` (1 = real frame). Padded frames
         are zeroed before the depthwise conv (so they act like zero padding for the
         real frames next to them) and excluded from the GRN time statistic."""
+        if _triton_enabled(x) and x.shape[-1] <= 4096:
+            compute_dtype = _autocast_compute_dtype(x)
+            h = triton_dwconv1d_cl(
+                x,
+                self.dwconv,
+                frame_mask=frame_mask,
+                apply_silu=False,
+                residual=False,
+                out_dtype=compute_dtype,
+            )
+            h = triton_rms_norm(h, self.norm, out_dtype=compute_dtype)
+            gv = self.pw_in(h)
+            h = _TritonSwiGLUGRNFn.apply(
+                gv, self.grn_gamma, self.grn_beta, frame_mask
+            )
+            delta = self.drop(self.pw_out(self.drop(h)))
+            return triton_mixed_add(x, delta)
+
         conv_in = x
         if frame_mask is not None:
             conv_in = x * frame_mask.to(dtype=x.dtype).unsqueeze(-1)
@@ -587,11 +6047,13 @@ class FineRateBoundaryBlock(nn.Module):
             dropout=dropout,
             residual_scale=residual_scale,
         )
+        self._compiled = False
 
     def compile_layers(self, mode: str = "default") -> None:
         self.temporal_mixer.compile(mode=mode, dynamic=False)
         self.time_layer.compile(mode=mode, dynamic=False)
         self.freq_layer.compile(mode=mode, dynamic=False)
+        self._compiled = True
 
     @staticmethod
     def _run_unit(
@@ -599,10 +6061,15 @@ class FineRateBoundaryBlock(nn.Module):
         x: torch.Tensor,
         use_checkpoint: bool,
         mask: torch.Tensor | None = None,
+        drop_keep: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
-        # Only pass the mask when there is one, so the unmasked (training) call
-        # signature and compiled graphs are unchanged.
-        args = (x,) if mask is None else (x, mask)
+        # Only pass optional args when present so compiled graphs stay clean.
+        if drop_keep is not None:
+            args: tuple = (x, mask, drop_keep)
+        elif mask is not None:
+            args = (x, mask)
+        else:
+            args = (x,)
         if not use_checkpoint:
             return module(*args)
         return checkpoint(module, *args, use_reentrant=False)
@@ -617,6 +6084,7 @@ class FineRateBoundaryBlock(nn.Module):
     ) -> torch.Tensor:
         """`t_mask`: optional `[B * bands, frames]` (1 = real frame)."""
         batch, frames, bands, dim = x.shape
+        fuse_dp = _triton_enabled(x) and not self._compiled and dim <= 4096
         t_in = x.permute(0, 2, 1, 3).reshape(batch * bands, frames, dim)
         t_mixed = self._run_unit(
             self.temporal_mixer, t_in, should_checkpoint, t_mask
@@ -625,6 +6093,11 @@ class FineRateBoundaryBlock(nn.Module):
 
         if keep_t is not None and isinstance(keep_t, float) and keep_t == 0.0:
             x = x_mixed
+        elif fuse_dp:
+            t_out = self._run_unit(
+                self.time_layer, t_mixed, should_checkpoint, t_mask, keep_t
+            )
+            x = t_out.reshape(batch, bands, frames, dim).permute(0, 2, 1, 3)
         else:
             t_out = self._run_unit(self.time_layer, t_mixed, should_checkpoint, t_mask)
             t_out = t_out.reshape(batch, bands, frames, dim).permute(0, 2, 1, 3)
@@ -633,6 +6106,11 @@ class FineRateBoundaryBlock(nn.Module):
         if keep_f is not None and isinstance(keep_f, float) and keep_f == 0.0:
             return x
         f_in = x.reshape(batch * frames, bands, dim)
+        if fuse_dp:
+            f_out = self._run_unit(
+                self.freq_layer, f_in, should_checkpoint, None, keep_f
+            )
+            return f_out.reshape(batch, frames, bands, dim)
         f_out = self._run_unit(self.freq_layer, f_in, should_checkpoint)
         f_out = f_out.reshape(batch, frames, bands, dim)
         return f_out if keep_f is None else x + (f_out - x) * keep_f
@@ -676,6 +6154,23 @@ class GEGLUFusion(nn.Module):
         x_skip: torch.Tensor,
         y_coarse: torch.Tensor,
     ) -> torch.Tensor:
+        if _triton_enabled(x_skip) and x_skip.shape[-1] <= 4096:
+            compute_dtype = _autocast_compute_dtype(x_skip)
+            eps_norm = _rms_norm_eps(
+                x_skip.dtype, self.skip_norm.weight.dtype, self.skip_norm.eps
+            )
+            y_cat = _TritonOrthoRMSNormCatFn.apply(
+                x_skip,
+                y_coarse,
+                self.skip_norm.weight,
+                self.coarse_norm.weight,
+                eps_norm,
+                compute_dtype,
+            )
+            gated = triton_geglu(self.wgv(y_cat))
+            delta = self.drop(self.wo(self.drop(gated)))
+            return triton_mixed_add(y_coarse, delta)
+
         s_f = self.skip_norm(x_skip).float()
         c = self.coarse_norm(y_coarse)
         c_dir = F.normalize(c.float(), dim=-1, eps=1e-6)
@@ -752,6 +6247,7 @@ class DualPathEncoder(nn.Module):
         )
         self.output_norm = nn.RMSNorm(config.dim)
         self.use_checkpoint = config.use_checkpoint
+        self._compiled = False
 
     def compile_layers(self, mode: str = "default") -> None:
         self.pre_block.compile_layers(mode=mode)
@@ -759,6 +6255,7 @@ class DualPathEncoder(nn.Module):
             unit.compile(mode=mode, dynamic=False)
         self.geglu_fusion.compile(mode=mode, dynamic=False)
         self.post_block.compile_layers(mode=mode)
+        self._compiled = True
 
     @staticmethod
     def _run_module(
@@ -766,8 +6263,14 @@ class DualPathEncoder(nn.Module):
         x: torch.Tensor,
         use_checkpoint: bool,
         mask: torch.Tensor | None = None,
+        drop_keep: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
-        args = (x,) if mask is None else (x, mask)
+        if drop_keep is not None:
+            args: tuple = (x, mask, drop_keep)
+        elif mask is not None:
+            args = (x, mask)
+        else:
+            args = (x,)
         if not use_checkpoint:
             return module(*args)
         return checkpoint(module, *args, use_reentrant=False)
@@ -840,6 +6343,7 @@ class DualPathEncoder(nn.Module):
 
         # 2. Unpatched fine-rate axial RoFormer stack: H^(l) = T_l(B_l(H^(l-1)))
         h = x_fine_skip
+        fuse_dp = _triton_enabled(h) and not self._compiled and dim <= 4096
         for layer_idx, (freq_layer, time_layer) in enumerate(
             zip(self.freq_layers, self.time_layers)
         ):
@@ -848,11 +6352,15 @@ class DualPathEncoder(nn.Module):
             keep_f = self._drop_keep_mask(batch, p_freq, h.device, h.dtype)
             if not (isinstance(keep_f, float) and keep_f == 0.0):
                 freq_in = h.reshape(batch * frames, bands, dim)
-                freq_out = self._run_module(
-                    freq_layer, freq_in, should_checkpoint
-                )
-                freq_out = freq_out.reshape(batch, frames, bands, dim)
-                h = freq_out if keep_f is None else h + (freq_out - h) * keep_f
+                if fuse_dp:
+                    h = self._run_module(
+                        freq_layer, freq_in, should_checkpoint, None, keep_f
+                    ).reshape(batch, frames, bands, dim)
+                else:
+                    freq_out = self._run_module(
+                        freq_layer, freq_in, should_checkpoint
+                    ).reshape(batch, frames, bands, dim)
+                    h = freq_out if keep_f is None else h + (freq_out - h) * keep_f
 
             p_time = self.drop_path * (block_offset + 1) / total_blocks
             keep_t = self._drop_keep_mask(batch, p_time, h.device, h.dtype)
@@ -860,13 +6368,23 @@ class DualPathEncoder(nn.Module):
                 time_in = h.permute(0, 2, 1, 3).reshape(
                     batch * bands, frames, dim
                 )
-                time_out = self._run_module(
-                    time_layer, time_in, should_checkpoint, t_mask
-                )
-                time_out = time_out.reshape(
-                    batch, bands, frames, dim
-                ).permute(0, 2, 1, 3)
-                h = time_out if keep_t is None else h + (time_out - h) * keep_t
+                if fuse_dp:
+                    h = (
+                        self._run_module(
+                            time_layer, time_in, should_checkpoint, t_mask, keep_t
+                        )
+                        .reshape(batch, bands, frames, dim)
+                        .permute(0, 2, 1, 3)
+                    )
+                else:
+                    time_out = (
+                        self._run_module(
+                            time_layer, time_in, should_checkpoint, t_mask
+                        )
+                        .reshape(batch, bands, frames, dim)
+                        .permute(0, 2, 1, 3)
+                    )
+                    h = time_out if keep_t is None else h + (time_out - h) * keep_t
 
         # 3. GEGLU Gated Residual Fusion (Eq. 16)
         if should_checkpoint:
@@ -900,7 +6418,7 @@ class DualPathEncoder(nn.Module):
             keep_f=keep_post_f,
             t_mask=t_mask,
         )
-        return self.output_norm(u)
+        return triton_rms_norm(u, self.output_norm)
 
 
 class BandInputGroup(nn.Module):
@@ -965,6 +6483,22 @@ class BandInputGroup(nn.Module):
         self,
         real_imag: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if _triton_enabled(real_imag) and not real_imag.requires_grad:
+            batch, frames = real_imag.shape[0], real_imag.shape[1]
+            feat_nbt, mean_square, spatial_cues = _TritonBandInputFeaturesFn.apply(
+                real_imag,
+                self.freq_indices,
+                self.bin_mask,
+                self.inv_bins,
+                self.gamma,
+            )
+            with torch.amp.autocast(device_type="cuda", enabled=False):
+                tokens_nbt = torch.bmm(feat_nbt.float(), self.weight.float())
+                tokens = _TritonNBTBiasActFn.apply(
+                    tokens_nbt, self.bias.float(), batch, frames, False
+                )
+            return tokens, mean_square, spatial_cues
+
         # Compute normalization and quadratic stereo spatial cues in fp32
         mask = self.bin_mask[None, None, :, :, None, None]
         gathered = real_imag[:, :, self.freq_indices].float() * mask
@@ -1140,45 +6674,53 @@ class BandSplit(nn.Module):
         real_imag: torch.Tensor,
         frame_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Normalize each chunk to exact unit RMS (respecting frame_mask) using
-        # LAPACK-style peak pre-scaling so squaring never underflows or overflows
-        # across the entire float32 dynamic range, giving exact global gain equivariance.
-        ri_f = real_imag.float().permute(0, 3, 2, 1, 4)
-        batch, frames = ri_f.shape[0], ri_f.shape[1]
-        if frame_mask is not None:
-            valid = frame_mask.to(device=ri_f.device, dtype=torch.float32).reshape(
-                batch, frames, 1, 1, 1
+        use_triton = _triton_enabled(real_imag) and not real_imag.requires_grad
+        if use_triton:
+            real_imag, frame_power = _triton_chunk_norm_and_frame_power(
+                real_imag, frame_mask
             )
-            ri_valid = ri_f * valid
-            peak = ri_valid.abs().amax(dim=(1, 2, 3, 4), keepdim=True)
-            ri_scaled = torch.where(
-                peak > 0.0,
-                ri_f / peak.clamp_min(1e-38),
-                torch.zeros_like(ri_f),
-            )
-            denom = (
-                valid.sum(dim=1, keepdim=True)
-                * float(ri_f.shape[2] * ri_f.shape[3] * ri_f.shape[4])
-            ).clamp_min(1.0)
-            rel_rms = (
-                (ri_scaled.square() * valid)
-                .sum(dim=(1, 2, 3, 4), keepdim=True)
-                .div(denom)
-                .sqrt()
-            )
+            batch, frames = real_imag.shape[0], real_imag.shape[1]
         else:
-            peak = ri_f.abs().amax(dim=(1, 2, 3, 4), keepdim=True)
-            ri_scaled = torch.where(
-                peak > 0.0,
-                ri_f / peak.clamp_min(1e-38),
-                torch.zeros_like(ri_f),
+            # Normalize each chunk to exact unit RMS (respecting frame_mask) using
+            # LAPACK-style peak pre-scaling so squaring never underflows or overflows
+            # across the entire float32 dynamic range, giving exact global gain equivariance.
+            ri_f = real_imag.float().permute(0, 3, 2, 1, 4)
+            batch, frames = ri_f.shape[0], ri_f.shape[1]
+            if frame_mask is not None:
+                valid = frame_mask.to(device=ri_f.device, dtype=torch.float32).reshape(
+                    batch, frames, 1, 1, 1
+                )
+                ri_valid = ri_f * valid
+                peak = ri_valid.abs().amax(dim=(1, 2, 3, 4), keepdim=True)
+                ri_scaled = torch.where(
+                    peak > 0.0,
+                    ri_f / peak.clamp_min(1e-38),
+                    torch.zeros_like(ri_f),
+                )
+                denom = (
+                    valid.sum(dim=1, keepdim=True)
+                    * float(ri_f.shape[2] * ri_f.shape[3] * ri_f.shape[4])
+                ).clamp_min(1.0)
+                rel_rms = (
+                    (ri_scaled.square() * valid)
+                    .sum(dim=(1, 2, 3, 4), keepdim=True)
+                    .div(denom)
+                    .sqrt()
+                )
+            else:
+                peak = ri_f.abs().amax(dim=(1, 2, 3, 4), keepdim=True)
+                ri_scaled = torch.where(
+                    peak > 0.0,
+                    ri_f / peak.clamp_min(1e-38),
+                    torch.zeros_like(ri_f),
+                )
+                rel_rms = ri_scaled.square().mean(dim=(1, 2, 3, 4), keepdim=True).sqrt()
+            real_imag = torch.where(
+                rel_rms > 0.0,
+                ri_scaled / rel_rms.clamp_min(1e-30),
+                torch.zeros_like(ri_scaled),
             )
-            rel_rms = ri_scaled.square().mean(dim=(1, 2, 3, 4), keepdim=True).sqrt()
-        real_imag = torch.where(
-            rel_rms > 0.0,
-            ri_scaled / rel_rms.clamp_min(1e-30),
-            torch.zeros_like(ri_scaled),
-        )
+            frame_power = real_imag.square().mean(dim=(2, 3, 4)).unsqueeze(-1)
 
         first_tokens, first_power, first_spatial = self.groups[0](real_imag)
         output = first_tokens.new_zeros(batch, frames, self.num_bands, self.dim)
@@ -1198,8 +6740,6 @@ class BandSplit(nn.Module):
             spatial_all.index_copy_(2, group.band_ids, group_spatial)
 
         log_rms = 0.5 * torch.log(band_power + 1e-14)
-        # Compute exact frame power directly from un-overlapped normalized spectrogram bins
-        frame_power = real_imag.square().mean(dim=(2, 3, 4)).unsqueeze(-1)
         frame_log_rms = 0.5 * torch.log(frame_power + 1e-14)
         spectral_relative = (log_rms - frame_log_rms).clamp(-16.0, 16.0)
         local_anchor = self._local_temporal_anchor(frame_log_rms, frame_mask)
@@ -1220,6 +6760,31 @@ class BandSplit(nn.Module):
             else contextlib.nullcontext()
         )
         with no_autocast:
+            if _triton_enabled(output):
+                cue_nbt = (
+                    cue_features.float()
+                    .reshape(batch * frames, self.num_bands, self.SPATIAL_ENERGY_DIM)
+                    .transpose(0, 1)
+                    .contiguous()
+                )
+                cue_h_nbt = torch.bmm(cue_nbt, self.cue_fc1_w.float())
+                cue_h = _TritonNBTBiasActFn.apply(
+                    cue_h_nbt, self.cue_fc1_b.float(), batch, frames, True
+                )
+                cue_p_nbt = torch.bmm(
+                    cue_h.reshape(batch * frames, self.num_bands, -1)
+                    .transpose(0, 1)
+                    .contiguous(),
+                    self.cue_fc2_w.float(),
+                )
+                cue_proj = _TritonNBTBiasActFn.apply(
+                    cue_p_nbt, self.cue_fc2_b.float(), batch, frames, False
+                )
+                metadata_tokens = self.metadata_proj(
+                    self.band_metadata.to(device=output.device, dtype=torch.float32)
+                )
+                return _TritonCueFiLMFn.apply(output.float(), cue_proj, metadata_tokens)
+
             cue_hidden = F.silu(
                 torch.einsum("btne,neh->btnh", cue_features.float(), self.cue_fc1_w.float())
                 + self.cue_fc1_b[None, None].float()
@@ -1325,6 +6890,42 @@ class BandMaskGroup(nn.Module):
             )
             out_view[:, :, :, self.matrix_channels :, :].zero_()
 
+    def forward_raw_nbt(
+        self,
+        x_f: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Triton-fused fp32 forward returning pre-bias `[N_group, B*T, feature_width]`
+        for direct fused bias+weight+overlap-add scatter in MaskHead."""
+        batch, frames, num_bands, dim = x_f.shape
+        h = triton_rms_norm(x_f, self.norm1, out_dtype=torch.float32)
+        h_nbt = h.reshape(batch * frames, num_bands, dim).transpose(0, 1).contiguous()
+        fc1_nbt = torch.bmm(h_nbt, self.fc1_weight.float())
+        h = _TritonNBTBiasActFn.apply(fc1_nbt, self.fc1_bias.float(), batch, frames, True)
+
+        # Temporal depthwise conv (K=3) + residual in channel-last [B*N, T, H] layout
+        h_bnt = h.permute(0, 2, 1, 3).reshape(batch * num_bands, frames, h.shape[-1])
+        t_mask = (
+            frame_mask[:, None, :].expand(batch, num_bands, frames).reshape(batch * num_bands, frames)
+            if frame_mask is not None
+            else None
+        )
+        h_t = triton_dwconv1d_cl(
+            h_bnt,
+            self.temporal_dwconv,
+            frame_mask=t_mask,
+            apply_silu=False,
+            residual=True,
+            out_dtype=torch.float32,
+        )
+        h = h_t.reshape(batch, num_bands, frames, h.shape[-1]).permute(0, 2, 1, 3)
+        h_norm2 = triton_rms_norm(h, self.norm2, out_dtype=torch.float32)
+        h = _TritonResidualSiLUFn.apply(h, self.fc2(h_norm2))
+        h_out_nbt = (
+            h.reshape(batch * frames, num_bands, h.shape[-1]).transpose(0, 1).contiguous()
+        )
+        return torch.bmm(h_out_nbt, self.output_weight.float())
+
     def forward(
         self,
         x: torch.Tensor,
@@ -1340,28 +6941,34 @@ class BandMaskGroup(nn.Module):
         )
         with no_autocast:
             x_f = x.float()
-            h = self.norm1(x_f)
-            h = F.silu(
-                torch.einsum("btnd,ndh->btnh", h, self.fc1_weight.float())
-                + self.fc1_bias[None, None].float()
-            )
+            if _triton_enabled(x_f):
+                raw_nbt = self.forward_raw_nbt(x_f, frame_mask)
+                raw = _TritonNBTBiasActFn.apply(
+                    raw_nbt, self.output_bias.float(), batch, frames, False
+                )
+            else:
+                h = self.norm1(x_f)
+                h = F.silu(
+                    torch.einsum("btnd,ndh->btnh", h, self.fc1_weight.float())
+                    + self.fc1_bias[None, None].float()
+                )
 
-            conv_in = h
-            if frame_mask is not None:
-                conv_in = h * frame_mask.float().reshape(batch, frames, 1, 1)
-            h_t = conv_in.permute(0, 2, 3, 1).reshape(
-                batch * num_bands, h.shape[-1], frames
-            )
-            h_t = self.temporal_dwconv(h_t).reshape(
-                batch, num_bands, h.shape[-1], frames
-            )
-            h = h + h_t.permute(0, 3, 1, 2)
-            h = h + F.silu(self.fc2(self.norm2(h)))
+                conv_in = h
+                if frame_mask is not None:
+                    conv_in = h * frame_mask.float().reshape(batch, frames, 1, 1)
+                h_t = conv_in.permute(0, 2, 3, 1).reshape(
+                    batch * num_bands, h.shape[-1], frames
+                )
+                h_t = self.temporal_dwconv(h_t).reshape(
+                    batch, num_bands, h.shape[-1], frames
+                )
+                h = h + h_t.permute(0, 3, 1, 2)
+                h = h + F.silu(self.fc2(self.norm2(h)))
 
-            raw = (
-                torch.einsum("btnh,nhq->btnq", h, self.output_weight.float())
-                + self.output_bias[None, None].float()
-            )
+                raw = (
+                    torch.einsum("btnh,nhq->btnq", h, self.output_weight.float())
+                    + self.output_bias[None, None].float()
+                )
 
         raw = raw.reshape(
             batch,
@@ -1477,6 +7084,76 @@ class MaskHead(nn.Module):
         )
         with no_autocast:
             x_f = x.float()
+            if _triton_enabled(x_f):
+                ctx = triton_rms_norm(
+                    x_f, self.band_context_norm, out_dtype=torch.float32
+                ).reshape(batch * frames, self.num_bands, self.dim)
+                ctx = triton_dwconv1d_cl(
+                    ctx,
+                    self.band_context_dw,
+                    frame_mask=None,
+                    apply_silu=True,
+                    residual=False,
+                    out_dtype=torch.float32,
+                )
+                x_f = triton_mixed_add(
+                    x_f,
+                    self.band_context_pw(ctx).reshape(
+                        batch, frames, self.num_bands, self.dim
+                    ),
+                )
+
+                freq_indices_list = tuple(
+                    g.flat_freq_indices.view(g.num_group_bands, g.bucket_width)
+                    for g in self.groups
+                )
+                bin_weights_list = tuple(
+                    g.flat_bin_weights.view(g.num_group_bands, g.bucket_width)
+                    for g in self.groups
+                )
+                raw_and_biases: list[torch.Tensor] = []
+                for group in self.groups:
+                    group_x = x_f.index_select(2, group.band_ids)
+                    raw_and_biases.append(group.forward_raw_nbt(group_x, frame_mask))
+                    raw_and_biases.append(group.output_bias.float())
+
+                output = _TritonMaskOverlapAddFn.apply(
+                    batch,
+                    frames,
+                    self.freq_bins,
+                    self.total_complex_channels,
+                    freq_indices_list,
+                    bin_weights_list,
+                    *raw_and_biases,
+                )
+                mask_part = output[:, : self.matrix_channels]
+                res_part = output[:, self.matrix_channels :]
+
+                refined_mask = _TritonSeamRefineFn.apply(
+                    mask_part,
+                    self.seam_dw.weight,
+                    self.seam_dw.bias,
+                    self.seam_pw.weight,
+                    self.seam_pw.bias,
+                    True,
+                ).reshape(
+                    batch,
+                    self.audio_channels,
+                    self.audio_channels,
+                    self.freq_bins,
+                    frames,
+                    2,
+                )
+                refined_res = _TritonSeamRefineFn.apply(
+                    res_part,
+                    self.res_seam_dw.weight,
+                    self.res_seam_dw.bias,
+                    self.res_seam_pw.weight,
+                    self.res_seam_pw.bias,
+                    False,
+                )
+                return refined_mask, refined_res
+
             ctx = self.band_context_norm(x_f).reshape(
                 batch * frames, self.num_bands, self.dim
             )
@@ -1591,6 +7268,18 @@ class StemSeparator(nn.Module):
         frame_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         mixture_c64 = mixture_spec.to(torch.complex64)
+        if _triton_enabled(mixture_c64) and not (
+            mask_deadzone > 0.0 and torch.is_grad_enabled()
+        ):
+            mix_ri = torch.view_as_real(mixture_c64)
+            vocal_mask_ri, vocal_res_ri = self.forward_masks_real(
+                mix_ri, frame_mask=frame_mask
+            )
+            est_ri = _TritonEstimateSpecsFn.apply(
+                vocal_mask_ri, vocal_res_ri, mix_ri, float(mask_deadzone)
+            )
+            return torch.view_as_complex(est_ri)
+
         vocal_mask, vocal_res = self(mixture_c64, frame_mask=frame_mask)
         # Exact per-frame mixture RMS via peak pre-scaling (strictly 1-homogeneous,
         # underflow/overflow-free across full float32 range, exact 0.0 on silent
@@ -1660,6 +7349,21 @@ def _mixture_weighted_complex_stft_mse(
     3. Mixture-anchored Mid/Side linear complex MSE.
     Unique Bayes-optimal minimizer: E[S | X] (exact full-track SDR optimum).
     """
+    if (
+        _triton_enabled(pred_spec)
+        and pred_spec.ndim == 5
+        and pred_spec.shape[2] == 2
+        and pred_spec.shape[-2] > 1
+    ):
+        return _TritonMixtureWeightedComplexSTFTMSEFn.apply(
+            pred_spec,
+            target_spec,
+            mixture_spec,
+            float(compress_exp),
+            float(w_precond),
+            float(w_ms),
+        )
+
     freq_bins = pred_spec.shape[-2]
     p_w = (
         parseval_weights
@@ -1965,7 +7669,26 @@ class SeparationLoss(nn.Module):
             (vocal_target_spec, mixture_spec - vocal_target_spec), dim=1
         )
 
-        wave_loss = mixture_normalized_wave_mse(pred_audio, target_audio, mix_power)
+        mix_mid, mix_side = mid_side(mixture_stem)
+        mid_anchor = torch.maximum(
+            mix_mid.square().mean(dim=-1), 0.05 * mix_power
+        ).detach()
+        side_anchor = torch.maximum(
+            mix_side.square().mean(dim=-1), 0.05 * mix_power
+        ).detach()
+
+        if _triton_enabled(pred_audio) and pred_audio.ndim == 4 and pred_audio.shape[2] == 2:
+            wave_loss, midside_loss = _TritonWaveMidSideMSEFn.apply(
+                pred_audio, target_audio, mix_power, mid_anchor, side_anchor
+            )
+        else:
+            wave_loss = mixture_normalized_wave_mse(pred_audio, target_audio, mix_power)
+            pred_mid, pred_side = mid_side(pred_audio)
+            true_mid, true_side = mid_side(target_audio)
+            midside_loss = 0.5 * (
+                mixture_normalized_wave_mse(pred_mid, true_mid, mid_anchor)
+                + mixture_normalized_wave_mse(pred_side, true_side, side_anchor)
+            )
         mrstft_loss = self.mrstft(pred_audio, target_audio, mixture_stem)
 
         win_norm = (0.5 * self.window.square().sum()).sqrt().clamp_min(1e-8)
@@ -1978,20 +7701,6 @@ class SeparationLoss(nn.Module):
             mix_normed,
             parseval_weights=self.main_parseval,
             compress_exp=0.6,
-        )
-
-        mix_mid, mix_side = mid_side(mixture_stem)
-        mid_anchor = torch.maximum(
-            mix_mid.square().mean(dim=-1), 0.05 * mix_power
-        ).detach()
-        side_anchor = torch.maximum(
-            mix_side.square().mean(dim=-1), 0.05 * mix_power
-        ).detach()
-        pred_mid, pred_side = mid_side(pred_audio)
-        true_mid, true_side = mid_side(target_audio)
-        midside_loss = 0.5 * (
-            mixture_normalized_wave_mse(pred_mid, true_mid, mid_anchor)
-            + mixture_normalized_wave_mse(pred_side, true_side, side_anchor)
         )
 
         sdr_loss = (
@@ -2076,16 +7785,16 @@ class SeparationLoss(nn.Module):
             pred_vocal_rms = pred_audio[:, 0].square().mean(dim=(-2, -1)).sqrt()
             true_vocal_rms = target_audio[:, 0].square().mean(dim=(-2, -1)).sqrt()
             active_segments = true_vocal_rms >= self.activity_threshold
-            if active_segments.any():
-                vocal_level_db = (
-                    20.0
-                    * torch.log10(
-                        (pred_vocal_rms[active_segments] + 1e-8)
-                        / (true_vocal_rms[active_segments] + 1e-8)
-                    )
-                ).mean()
-            else:
-                vocal_level_db = pred_audio.new_tensor(0.0)
+            ratio_db = 20.0 * torch.log10(
+                (pred_vocal_rms + 1e-8) / (true_vocal_rms + 1e-8)
+            )
+            active_f = active_segments.to(dtype=ratio_db.dtype)
+            active_count = active_f.sum()
+            vocal_level_db = torch.where(
+                active_count > 0.0,
+                (ratio_db * active_f).sum() / active_count.clamp_min(1.0),
+                pred_audio.new_tensor(0.0),
+            )
             vocal_mask_mag = (
                 estimates[:, 0].abs().sum(dim=(1, 2, 3))
                 / mixture_spec.abs().sum(dim=(1, 2, 3)).clamp_min(1e-6)
@@ -3024,16 +8733,344 @@ def split_decay_parameters(
     ]
 
 
+def _make_fused_prodigy_class():
+    from prodigyopt import Prodigy
+
+    class FusedProdigy(Prodigy):
+        """Drop-in multi-tensor Triton-fused Prodigy optimizer.
+        Replaces ~6,000 per-parameter kernel launches and ~1,080 GPU-CPU syncs
+        with 2 fused Triton kernel launches and 1 single 16-byte sync per step,
+        while remaining mathematically and checkpoint-format identical to Prodigy.
+        """
+
+        checkpoint_class_name = "Prodigy"
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._triton_static_key: tuple | None = None
+            self._triton_static_cache: tuple | None = None
+
+        @torch.no_grad()
+        def step(self, closure=None):
+            if not (USE_TRITON_KERNELS and TRITON_AVAILABLE):
+                return super().step(closure)
+
+            group0 = self.param_groups[0]
+            if group0.get("fsdp_in_use", False):
+                return super().step(closure)
+
+            # Collect active params & check CUDA fp32 eligibility
+            beta1, beta2 = group0["betas"]
+            slice_p = group0["slice_p"]
+            safeguard_warmup = group0["safeguard_warmup"]
+            d0 = group0["d0"]
+            lr = max(g["lr"] for g in self.param_groups)
+
+            active_items: list[tuple[torch.Tensor, torch.Tensor, dict, dict]] = []
+            device: torch.device | None = None
+            for group in self.param_groups:
+                if (
+                    group["slice_p"] != slice_p
+                    or group["safeguard_warmup"] != safeguard_warmup
+                    or group["d0"] != d0
+                    or group["betas"] != (beta1, beta2)
+                ):
+                    return super().step(closure)
+                group_lr = group["lr"]
+                if group_lr not in (lr, 0.0):
+                    return super().step(closure)
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    if (
+                        hasattr(p, "_fsdp_flattened")
+                        or not p.is_cuda
+                        or p.dtype != torch.float32
+                        or p.grad.dtype != torch.float32
+                        or not p.is_contiguous()
+                    ):
+                        return super().step(closure)
+                    if device is None:
+                        device = p.device
+                    elif p.device != device:
+                        return super().step(closure)
+                    grad = p.grad.data
+                    if not grad.is_contiguous():
+                        grad = grad.contiguous()
+                        p.grad.data = grad
+                    state = self.state[p]
+                    if "step" not in state:
+                        state["step"] = 0
+                        state["s"] = torch.zeros_like(p.data.flatten()[::slice_p]).detach()
+                        if p.any():
+                            state["p0"] = p.flatten()[::slice_p].detach().clone()
+                        else:
+                            state["p0"] = torch.tensor(0, device=p.device, dtype=p.dtype)
+                        if beta1 > 0:
+                            state["exp_avg"] = torch.zeros_like(p.data).detach()
+                        state["exp_avg_sq"] = torch.zeros_like(p.data).detach()
+                    active_items.append((p, grad, state, group))
+
+            loss = None
+            if closure is not None:
+                with torch.enable_grad():
+                    loss = closure()
+            if not active_items or device is None:
+                return loss
+
+            use_bias_correction = group0["use_bias_correction"]
+            beta3 = group0["beta3"]
+            if beta3 is None:
+                beta3 = math.sqrt(beta2)
+            k = group0["k"]
+            d = group0["d"]
+            d_max = group0["d_max"]
+            d_coef = group0["d_coef"]
+            if use_bias_correction:
+                bias_correction = ((1.0 - beta2 ** (k + 1)) ** 0.5) / (
+                    1.0 - beta1 ** (k + 1)
+                )
+            else:
+                bias_correction = 1.0
+            dlr = d * lr * bias_correction
+            growth_rate = group0["growth_rate"]
+            decouple = group0["decouple"]
+            d_numerator = group0["d_numerator"] * beta3
+
+            block_size = 2048
+            static_key = tuple(
+                (
+                    p.data_ptr(),
+                    state["exp_avg"].data_ptr() if beta1 > 0 else 0,
+                    state["exp_avg_sq"].data_ptr(),
+                    state["s"].data_ptr(),
+                    state["p0"].data_ptr(),
+                    state["p0"].ndim == 0,
+                    p.numel(),
+                )
+                for p, _g, state, _grp in active_items
+            )
+            if self._triton_static_key != static_key:
+                p_ptrs = torch.tensor(
+                    [it[0] for it in static_key], device=device, dtype=torch.int64
+                )
+                m_ptrs = torch.tensor(
+                    [it[1] for it in static_key], device=device, dtype=torch.int64
+                )
+                v_ptrs = torch.tensor(
+                    [it[2] for it in static_key], device=device, dtype=torch.int64
+                )
+                s_ptrs = torch.tensor(
+                    [it[3] for it in static_key], device=device, dtype=torch.int64
+                )
+                p0_ptrs = torch.tensor(
+                    [it[4] for it in static_key], device=device, dtype=torch.int64
+                )
+                p0_is_zero = torch.tensor(
+                    [1 if it[5] else 0 for it in static_key],
+                    device=device,
+                    dtype=torch.int32,
+                )
+                n_elems = torch.tensor(
+                    [it[6] for it in static_key], device=device, dtype=torch.int32
+                )
+                chunk_tidx_list: list[int] = []
+                chunk_off_list: list[int] = []
+                for idx, it in enumerate(static_key):
+                    n_e = it[6]
+                    for off in range(0, n_e, block_size):
+                        chunk_tidx_list.append(idx)
+                        chunk_off_list.append(off)
+                chunk_tidx = torch.tensor(
+                    chunk_tidx_list, device=device, dtype=torch.int32
+                )
+                chunk_off = torch.tensor(
+                    chunk_off_list, device=device, dtype=torch.int32
+                )
+                stats_buf = torch.zeros((2,), device=device, dtype=torch.float64)
+                n_tensors = len(static_key)
+                g_ptrs_cpu = torch.empty((n_tensors,), dtype=torch.int64, pin_memory=True)
+                g_ptrs_gpu = torch.empty((n_tensors,), device=device, dtype=torch.int64)
+                decays_cpu = torch.empty((n_tensors,), dtype=torch.float32, pin_memory=True)
+                decays_gpu = torch.empty((n_tensors,), device=device, dtype=torch.float32)
+                eps_cpu = torch.empty((n_tensors,), dtype=torch.float32, pin_memory=True)
+                eps_gpu = torch.empty((n_tensors,), device=device, dtype=torch.float32)
+                lr_act_cpu = torch.empty((n_tensors,), dtype=torch.int32, pin_memory=True)
+                lr_act_gpu = torch.empty((n_tensors,), device=device, dtype=torch.int32)
+                self._triton_static_key = static_key
+                self._triton_sched_key = None
+                self._triton_static_cache = (
+                    p_ptrs,
+                    m_ptrs,
+                    v_ptrs,
+                    s_ptrs,
+                    p0_ptrs,
+                    p0_is_zero,
+                    n_elems,
+                    chunk_tidx,
+                    chunk_off,
+                    stats_buf,
+                    g_ptrs_cpu,
+                    g_ptrs_gpu,
+                    decays_cpu,
+                    decays_gpu,
+                    eps_cpu,
+                    eps_gpu,
+                    lr_act_cpu,
+                    lr_act_gpu,
+                )
+
+            (
+                p_ptrs,
+                m_ptrs,
+                v_ptrs,
+                s_ptrs,
+                p0_ptrs,
+                p0_is_zero,
+                n_elems,
+                chunk_tidx,
+                chunk_off,
+                stats_buf,
+                g_ptrs_cpu,
+                g_ptrs_gpu,
+                decays_cpu,
+                decays_gpu,
+                eps_cpu,
+                eps_gpu,
+                lr_act_cpu,
+                lr_act_gpu,
+            ) = self._triton_static_cache
+            g_ptrs_cpu.copy_(
+                torch.tensor(
+                    [g.data_ptr() for _p, g, _s, _grp in active_items],
+                    dtype=torch.int64,
+                )
+            )
+            g_ptrs_gpu.copy_(g_ptrs_cpu, non_blocking=True)
+
+            sched_key = tuple(
+                (float(g["weight_decay"]), float(g["eps"]), g["lr"] > 0.0)
+                for g in self.param_groups
+            )
+            if self._triton_sched_key != sched_key:
+                decays_cpu.copy_(
+                    torch.tensor(
+                        [float(grp["weight_decay"]) for _p, _g, _s, grp in active_items],
+                        dtype=torch.float32,
+                    )
+                )
+                eps_cpu.copy_(
+                    torch.tensor(
+                        [float(grp["eps"]) for _p, _g, _s, grp in active_items],
+                        dtype=torch.float32,
+                    )
+                )
+                lr_act_cpu.copy_(
+                    torch.tensor(
+                        [1 if grp["lr"] > 0.0 else 0 for _p, _g, _s, grp in active_items],
+                        dtype=torch.int32,
+                    )
+                )
+                decays_gpu.copy_(decays_cpu, non_blocking=True)
+                eps_gpu.copy_(eps_cpu, non_blocking=True)
+                lr_act_gpu.copy_(lr_act_cpu, non_blocking=True)
+                self._triton_sched_key = sched_key
+            g_ptrs = g_ptrs_gpu
+            decays = decays_gpu
+            eps_arr = eps_gpu
+            lr_active = lr_act_gpu
+
+            stats_buf.zero_()
+            num_chunks = chunk_tidx.shape[0]
+            s_alpha = (d / d0) * d if safeguard_warmup else (d / d0) * dlr
+            _triton_prodigy_pass1_kernel[(num_chunks,)](
+                p_ptrs,
+                g_ptrs,
+                m_ptrs,
+                v_ptrs,
+                s_ptrs,
+                p0_ptrs,
+                n_elems,
+                p0_is_zero,
+                decays,
+                lr_active,
+                chunk_tidx,
+                chunk_off,
+                stats_buf,
+                float(beta1),
+                float(beta2),
+                float(beta3),
+                float(d),
+                float(d * (1.0 - beta1)),
+                float(d * d * (1.0 - beta2)),
+                float(s_alpha),
+                DECOUPLE=bool(decouple),
+                USE_BETA1=bool(beta1 > 0.0),
+                SLICE_P=int(slice_p),
+                BLOCK=block_size,
+                num_warps=4,
+            )
+
+            dot_total, d_denom = stats_buf.tolist()
+            if d_denom == 0.0:
+                return loss
+
+            d_hat = d
+            global_d_numerator = d_numerator
+            global_d_denom = d_denom
+            if lr > 0.0:
+                delta_numerator = (d / d0) * dlr * dot_total
+                global_d_numerator = d_numerator + delta_numerator
+                d_hat = d_coef * global_d_numerator / global_d_denom
+                if d == d0:
+                    d = max(d, d_hat)
+                d_max = max(d_max, d_hat)
+                d = min(d_max, d * growth_rate)
+
+            for group in self.param_groups:
+                group["d_numerator"] = global_d_numerator
+                group["d_denom"] = global_d_denom
+                group["d"] = d
+                group["d_max"] = d_max
+                group["d_hat"] = d_hat
+                group["k"] = k + 1
+            for _p, _g, state, _grp in active_items:
+                state["step"] += 1
+
+            _triton_prodigy_pass2_kernel[(num_chunks,)](
+                p_ptrs,
+                g_ptrs,
+                m_ptrs,
+                v_ptrs,
+                n_elems,
+                decays,
+                eps_arr,
+                chunk_tidx,
+                chunk_off,
+                float(d),
+                float(dlr),
+                DECOUPLE=bool(decouple),
+                USE_BETA1=bool(beta1 > 0.0),
+                BLOCK=block_size,
+                num_warps=4,
+            )
+            return loss
+
+    return FusedProdigy
+
+
 def build_optimizer(
     model: nn.Module,
     weight_decay: float,
     slice_p: int,
     eps: float = 1e-12,
 ) -> torch.optim.Optimizer:
-    from prodigyopt import Prodigy
-
     param_groups = split_decay_parameters(model, weight_decay)
-    return Prodigy(
+    if USE_TRITON_KERNELS and TRITON_AVAILABLE:
+        opt_cls = _make_fused_prodigy_class()
+    else:
+        from prodigyopt import Prodigy as opt_cls
+    return opt_cls(
         param_groups,
         lr=1.0,
         betas=(0.9, 0.98),
@@ -3215,7 +9252,9 @@ def save_checkpoint(
         "ema_state_dict": clean_state_dict(ema.state_dict()),
         "ema_updates": ema.updates,
         "optimizer_state_dict": optimizer.state_dict(),
-        "optimizer_class": optimizer.__class__.__name__,
+        "optimizer_class": getattr(
+            optimizer, "checkpoint_class_name", optimizer.__class__.__name__
+        ),
         "scaler_state_dict": scaler.state_dict(),
         "best_sdr": best_sdr,
         "validation_metric": VALIDATION_METRIC,
@@ -3759,7 +9798,9 @@ def train(
         best_sdr = float(checkpoint_data.get("best_sdr", best_sdr))
         avg_loss = float(checkpoint_data.get("avg_loss", 0.0))
 
-        expected_opt_class = optimizer.__class__.__name__
+        expected_opt_class = getattr(
+            optimizer, "checkpoint_class_name", optimizer.__class__.__name__
+        )
         if args.reset_optimizer:
             print(
                 f"Loaded exact weights; --reset_optimizer starts a fresh "
@@ -3767,7 +9808,10 @@ def train(
             )
         else:
             saved_optimizer_class = checkpoint_data.get("optimizer_class")
-            if saved_optimizer_class != expected_opt_class:
+            compatible_opt_classes = {expected_opt_class}
+            if expected_opt_class == "Prodigy":
+                compatible_opt_classes.add("FusedProdigy")
+            if saved_optimizer_class not in compatible_opt_classes:
                 raise RuntimeError(
                     f"Checkpoint optimizer is {saved_optimizer_class!r}, expected "
                     f"{expected_opt_class!r}. Pass --reset_optimizer to switch optimizers."
@@ -4221,6 +10265,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ckpt", action=argparse.BooleanOptionalAction, default=True
     )
+    parser.add_argument(
+        "--triton",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use custom fused Triton CUDA kernels by default (disable with --no-triton).",
+    )
     parser.add_argument("--compile", action="store_true")
 
     parser.add_argument(
@@ -4335,8 +10385,10 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    global USE_TRITON_KERNELS
     args = build_parser().parse_args()
     validate_runtime_args(args)
+    USE_TRITON_KERNELS = bool(args.triton and TRITON_AVAILABLE)
     os.makedirs("ckpts", exist_ok=True)
     os.makedirs("best_ckpts", exist_ok=True)
     os.makedirs(args.output_dir, exist_ok=True)
@@ -4417,7 +10469,7 @@ def main() -> None:
     print(
         f"124-band Residual SubRoFormer (1 pre + {config.depth}x axial[unpatched] + 1 post) "
         f"parameters: {parameter_count / 1e6:.2f}M (encoder: {encoder_count / 1e6:.2f}M, "
-        f"mask head: {mask_count / 1e6:.2f}M)"
+        f"mask head: {mask_count / 1e6:.2f}M) | triton_fused={'on' if USE_TRITON_KERNELS and device.type == 'cuda' else 'off'}"
     )
 
     if args.train:
