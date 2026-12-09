@@ -275,7 +275,8 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         )
 
     checkpoint = resolve_checkpoint(args, main_dir, mvsep)
-    config = mvsep.inspect_checkpoint_config(str(checkpoint))
+    fallback = _default_model_config(mvsep)
+    config = mvsep.inspect_checkpoint_config(str(checkpoint), fallback)
     config.use_checkpoint = False
 
     if hasattr(args, "segment_seconds"):
@@ -299,9 +300,10 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
     default_device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(args.device if args.device is not None else default_device)
     if device.type == "cuda":
-        torch.set_float32_matmul_precision("high")
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        # Match mvsep.py: enforce true 23-bit IEEE fp32 (disable 10-bit TF32).
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
     elif args.precision != "fp32":
         print(
             f"{device.type.upper()} inference uses FP32; ignoring --precision={args.precision}."
@@ -312,14 +314,6 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         if not torch.cuda.is_bf16_supported():
             print("CUDA device lacks BF16 support; falling back to FP16.")
             args.precision = "fp16"
-
-    use_triton = bool(
-        getattr(args, "triton", True)
-        and getattr(mvsep, "_HAS_TRITON", False)
-        and device.type == "cuda"
-    )
-    if hasattr(mvsep, "_USE_TRITON_KERNELS"):
-        mvsep._USE_TRITON_KERNELS = use_triton
 
     model = mvsep.StemSeparator(config)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
@@ -333,9 +327,9 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         parameter.numel() for parameter in model.mask_head.parameters()
     )
     print(
-        f"{config.num_bands}-band BandSplit RoPE Transformer "
-        f"({config.depth}x axial @ dim={config.dim}) parameters: "
-        f"{parameter_count / 1e6:.2f}M (split: {split_count / 1e6:.2f}M, "
+        f"{config.num_bands}-band Residual SubRoFormer "
+        f"(1 pre + {config.depth}x axial[unpatched] + 1 post @ dim={config.dim}) "
+        f"parameters: {parameter_count / 1e6:.2f}M (split: {split_count / 1e6:.2f}M, "
         f"encoder: {encoder_count / 1e6:.2f}M, mask head: {mask_count / 1e6:.2f}M)"
     )
     mvsep.load_inference_weights(model, str(checkpoint))
@@ -414,9 +408,8 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
         raise ValueError("--segment-seconds is too short for the checkpoint STFT window.")
     if overlap < 0 or overlap >= chunk_size:
         raise ValueError("--overlap-seconds must be non-negative and shorter than the segment.")
-    infer_batch_size = int(getattr(args, "infer_batch_size", 1))
+    mask_deadzone = float(getattr(args, "mask_deadzone", 0.0))
     use_compile = bool(getattr(args, "compile", False))
-    use_triton = bool(getattr(mvsep, "_USE_TRITON_KERNELS", False))
 
     print(f"Dataset: {len(mixtures)} mixtures from {args.dataset_dir.resolve()}")
     print(f"Model script: {model_script}")
@@ -424,8 +417,7 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
     print(
         f"Inference: device={device}, precision={args.precision}, "
         f"segment={args.segment_seconds:g}s, overlap={overlap_seconds:g}s, "
-        f"batch_size={infer_batch_size}, compile={use_compile}, "
-        f"triton={use_triton}"
+        f"mask_deadzone={mask_deadzone:g}, compile={use_compile}"
     )
     print(f"Output stems: {', '.join(args.stems)}")
 
@@ -450,7 +442,7 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
                     device=device,
                     precision=args.precision,
                     show_progress=False,
-                    infer_batch_size=infer_batch_size,
+                    mask_deadzone=mask_deadzone,
                 )
                 by_model_stem = dict(zip(mvsep.STEMS, predictions))
                 selected_predictions: dict[str, Any] = {}
@@ -542,23 +534,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sliding-window overlap in seconds (default: 0.50 * --segment-seconds).",
     )
     parser.add_argument(
-        "--infer-batch-size",
-        type=int,
-        default=1,
-        help="Number of full chunks to batch together during inference.",
+        "--mask-deadzone",
+        type=float,
+        default=0.0,
+        help=(
+            "Optional inference soft-threshold on estimated vocal magnitude relative "
+            "to mixture in [0, 1). Default 0.0 avoids active-bin shrinkage and "
+            "preserves maximum SDR."
+        ),
     )
     parser.add_argument(
         "--compile",
         action="store_true",
         help="Compile separator modules with torch.compile.",
     )
-    parser.add_argument(
-        "--triton",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Use fused Triton CUDA kernels when Triton is installed.",
-    )
-    parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
+    parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="fp32")
     parser.add_argument("--device", default=None, help="Torch device, for example cuda or cpu.")
     parser.add_argument(
         "--expected-songs",
@@ -582,8 +572,8 @@ def main() -> None:
         raise ValueError("--overlap-seconds cannot be negative.")
     if args.overlap_seconds >= args.segment_seconds:
         raise ValueError("--overlap-seconds must be smaller than --segment-seconds.")
-    if args.infer_batch_size <= 0:
-        raise ValueError("--infer-batch-size must be positive.")
+    if args.mask_deadzone < 0.0 or args.mask_deadzone >= 1.0:
+        raise ValueError("--mask-deadzone must be in [0, 1).")
     if len(args.stems) != len(set(args.stems)):
         raise ValueError("--stems cannot contain duplicates.")
 
