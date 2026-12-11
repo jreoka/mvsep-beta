@@ -27,6 +27,10 @@ AUDIO_CHANNELS = 2
 NUM_BANDS = 124
 
 
+def compute_dtype(x: torch.Tensor) -> torch.dtype:
+    return torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
+
+
 def clean_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return {k.replace("_orig_mod.", "").replace("._orig_mod", ""): v for k, v in state_dict.items()}
 
@@ -65,15 +69,15 @@ def make_istft(spec: torch.Tensor, length: int, n_fft: int, hop_length: int, win
     return audio.reshape(*lead, length)
 
 
-def rope_cos_sin(seq_len: int, head_dim: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+def rope_cos_sin(seq_len: int, head_dim: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
     inv_freq = 1.0 / (10_000.0 ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
     angles = torch.outer(torch.arange(seq_len, device=device, dtype=torch.float32), inv_freq)
-    return angles.cos()[None, None], angles.sin()[None, None]
+    return angles.cos().to(dtype)[None, None], angles.sin().to(dtype)[None, None]
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    x1, x2 = x.float().chunk(2, dim=-1)
-    return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
 
 
 class SwiGLU(nn.Module):
@@ -143,10 +147,10 @@ class DualPathEncoder(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch, frames, bands, dim = x.shape
-        h = x.float()
+        h = x.to(compute_dtype(x))
         use_ckpt = self.use_checkpoint and torch.is_grad_enabled() and h.requires_grad
-        freq_cos, freq_sin = rope_cos_sin(bands, self.head_dim, h.device)
-        time_cos, time_sin = rope_cos_sin(frames, self.head_dim, h.device)
+        freq_cos, freq_sin = rope_cos_sin(bands, self.head_dim, h.device, h.dtype)
+        time_cos, time_sin = rope_cos_sin(frames, self.head_dim, h.device, h.dtype)
         total_blocks = max(1, 2 * self.depth - 1)
         for i, (freq_layer, time_layer) in enumerate(zip(self.freq_layers, self.time_layers)):
             keep_f = self._drop_scale(batch, self.drop_path * (2 * i) / total_blocks, h.device, h.dtype)
@@ -190,11 +194,11 @@ class BandInputGroup(nn.Module):
         coh_denom = left_pow.clamp_min(0.0).sqrt() * right_pow.clamp_min(0.0).sqrt() + 1e-14
         spatial_cues = torch.stack((ms_log_ratio, (cross_r / coh_denom).clamp(-1.0, 1.0), (cross_i / coh_denom).clamp(-1.0, 1.0)), dim=-1)
 
+        dtype = compute_dtype(real_imag)
         features = gathered.reshape(gathered.shape[0], gathered.shape[1], self.num_group_bands, self.feature_width)
         mean_square = ((0.25 * inv_bins) * total_pow).unsqueeze(-1)
-        features = features * torch.rsqrt(mean_square + 1e-14) * self.gamma[None, None].float()
-        with torch.amp.autocast(device_type=features.device.type, enabled=False):
-            tokens = torch.einsum("btni,nid->btnd", features, self.weight.float()) + self.bias.float()
+        features = (features * torch.rsqrt(mean_square + 1e-14) * self.gamma[None, None].float()).to(dtype)
+        tokens = torch.einsum("btni,nid->btnd", features, self.weight.to(dtype)) + self.bias[None, None].to(dtype)
         return tokens, mean_square.squeeze(-1), spatial_cues
 
 
@@ -245,7 +249,8 @@ class BandSplit(nn.Module):
         real_imag = torch.where(rel_rms > 0.0, ri_scaled / rel_rms.clamp_min(1e-30), torch.zeros_like(ri_scaled))
         frame_power = real_imag.square().mean(dim=(2, 3, 4)).unsqueeze(-1)
 
-        output = real_imag.new_zeros(batch, frames, self.num_bands, self.dim)
+        dtype = compute_dtype(real_imag)
+        output = real_imag.new_zeros(batch, frames, self.num_bands, self.dim, dtype=dtype)
         band_power = real_imag.new_zeros(batch, frames, self.num_bands)
         spatial_all = real_imag.new_zeros(batch, frames, self.num_bands, 3)
         for group in self.groups:
@@ -258,12 +263,11 @@ class BandSplit(nn.Module):
         frame_log_rms = 0.5 * torch.log(frame_power + 1e-14)
         spectral_rel = (log_rms - frame_log_rms).clamp(-16.0, 16.0)
         temporal_rel = frame_log_rms.clamp(-16.0, 16.0)
-        cue_features = torch.cat((spectral_rel.unsqueeze(-1), temporal_rel.expand_as(log_rms).unsqueeze(-1), spatial_all), dim=-1)
+        cue_features = torch.cat((spectral_rel.unsqueeze(-1), temporal_rel.expand_as(log_rms).unsqueeze(-1), spatial_all), dim=-1).to(dtype)
 
-        with torch.amp.autocast(device_type=output.device.type, enabled=False):
-            cue_h = F.silu(torch.einsum("btne,neh->btnh", cue_features, self.cue_fc1_w.float()) + self.cue_fc1_b[None, None].float())
-            cue_proj = torch.einsum("btnh,nhd->btnd", cue_h, self.cue_fc2_w.float()) + self.cue_fc2_b[None, None].float()
-            meta = self.metadata_proj(self.band_metadata.to(output.device))[None, None]
+        cue_h = F.silu(torch.einsum("btne,neh->btnh", cue_features, self.cue_fc1_w.to(dtype)) + self.cue_fc1_b[None, None].to(dtype))
+        cue_proj = torch.einsum("btnh,nhd->btnd", cue_h, self.cue_fc2_w.to(dtype)) + self.cue_fc2_b[None, None].to(dtype)
+        meta = self.metadata_proj(self.band_metadata)[None, None].to(dtype)
         cue_scale, cue_shift = cue_proj.chunk(2, dim=-1)
         return output * torch.sigmoid(cue_scale) + cue_shift + meta
 
@@ -293,10 +297,10 @@ class BandMaskGroup(nn.Module):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         batch, frames = x.shape[:2]
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            h = self.norm1(x.float())
-            h = F.silu(torch.einsum("btnd,ndh->btnh", h, self.fc1_weight.float()) + self.fc1_bias[None, None].float())
-            raw = torch.einsum("btnh,nhq->btnq", h, self.output_weight.float()) + self.output_bias[None, None].float()
+        dtype = compute_dtype(x)
+        h = self.norm1(x).to(dtype)
+        h = F.silu(torch.einsum("btnd,ndh->btnh", h, self.fc1_weight.to(dtype)) + self.fc1_bias[None, None].to(dtype))
+        raw = torch.einsum("btnh,nhq->btnq", h, self.output_weight.to(dtype)) + self.output_bias[None, None].to(dtype)
         raw = raw.reshape(batch, frames, self.num_group_bands, self.band_width, self.total_complex_channels, 2)
         source = raw.permute(0, 4, 2, 3, 1, 5).reshape(batch, self.total_complex_channels, self.num_group_bands * self.band_width, frames, 2)
         return source, self.flat_freq_indices
@@ -315,16 +319,16 @@ class MaskHead(nn.Module):
 
     def forward_real(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         batch, frames = x.shape[:2]
-        with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            x_f = x.float()
-            output = x_f.new_zeros(batch, self.total_complex_channels, self.freq_bins, frames, 2)
-            for group in self.groups:
-                source, flat_indices = group(x_f.index_select(2, group.band_ids))
-                output.index_copy_(2, flat_indices, source)
-            output[:, 0, :, :, 0] += 0.5
-            output[:, 3, :, :, 0] += 0.5
-            mask = output[:, : self.matrix_channels].reshape(batch, AUDIO_CHANNELS, AUDIO_CHANNELS, self.freq_bins, frames, 2)
-            return mask, output[:, self.matrix_channels :]
+        dtype = compute_dtype(x)
+        output = x.new_zeros(batch, self.total_complex_channels, self.freq_bins, frames, 2, dtype=dtype)
+        for group in self.groups:
+            source, flat_indices = group(x.index_select(2, group.band_ids))
+            output.index_copy_(2, flat_indices, source)
+        output = output.float()
+        output[:, 0, :, :, 0] += 0.5
+        output[:, 3, :, :, 0] += 0.5
+        mask = output[:, : self.matrix_channels].reshape(batch, AUDIO_CHANNELS, AUDIO_CHANNELS, self.freq_bins, frames, 2)
+        return mask, output[:, self.matrix_channels :]
 
 
 class StemSeparator(nn.Module):
@@ -360,38 +364,10 @@ class StemSeparator(nn.Module):
 
 
 def _parseval_bin_weights(freq_bins: int) -> torch.Tensor:
-    w = torch.ones(1, 1, 1, freq_bins, 1, dtype=torch.float32)
+    w = torch.ones(1, 1, freq_bins, 1, dtype=torch.float32)
     w[..., 0, :] = 0.5
     w[..., -1, :] = 0.5
     return w
-
-
-def _mixture_weighted_complex_stft_mse(
-    pred_spec: torch.Tensor,
-    target_spec: torch.Tensor,
-    mixture_spec: torch.Tensor,
-    parseval_w: torch.Tensor,
-    w_ms: float = 0.10,
-) -> torch.Tensor:
-    p_w_mix = parseval_w.squeeze(1)
-    mix_sq = (mixture_spec.real.square() + mixture_spec.imag.square()).detach()
-    mix_power = (mix_sq * p_w_mix).mean(dim=(1, 2, 3)).clamp_min(1e-24)
-    diff_c = pred_spec - target_spec
-    diff_sq = diff_c.real.square() + diff_c.imag.square()
-
-    unif_mse = ((diff_sq * parseval_w).mean(dim=(1, 2, 3, 4)) / mix_power).mean()
-    diff_mid = 0.5 * (diff_c[:, :, 0] + diff_c[:, :, 1])
-    diff_side = 0.5 * (diff_c[:, :, 0] - diff_c[:, :, 1])
-    mix_mid = (0.5 * (mixture_spec[:, 0] + mixture_spec[:, 1])).detach()
-    mix_side = (0.5 * (mixture_spec[:, 0] - mixture_spec[:, 1])).detach()
-    p_w_ms = parseval_w[:, :, 0]
-    mid_denom = torch.maximum(((mix_mid.real.square() + mix_mid.imag.square()) * p_w_ms[:, 0]).mean(dim=(1, 2)), 0.05 * mix_power).clamp_min(1e-24)
-    side_denom = torch.maximum(((mix_side.real.square() + mix_side.imag.square()) * p_w_ms[:, 0]).mean(dim=(1, 2)), 0.05 * mix_power).clamp_min(1e-24)
-    ms_mse = 0.5 * (
-        (((diff_mid.real.square() + diff_mid.imag.square()) * p_w_ms).mean(dim=(1, 2, 3)) / mid_denom).mean()
-        + (((diff_side.real.square() + diff_side.imag.square()) * p_w_ms).mean(dim=(1, 2, 3)) / side_denom).mean()
-    )
-    return (1.0 - w_ms) * unif_mse + w_ms * ms_mse
 
 
 class MultiResolutionSTFTLoss(nn.Module):
@@ -407,29 +383,47 @@ class MultiResolutionSTFTLoss(nn.Module):
     ):
         super().__init__()
         self.resolutions = tuple(resolutions)
+        self.inv_win_norms: list[float] = []
         for i, (n_fft, _hop, win_length) in enumerate(self.resolutions):
-            self.register_buffer(f"window_{i}", torch.hann_window(win_length), persistent=False)
+            win = torch.hann_window(win_length)
+            self.register_buffer(f"window_{i}", win, persistent=False)
             self.register_buffer(f"parseval_{i}", _parseval_bin_weights(n_fft // 2 + 1), persistent=False)
+            self.inv_win_norms.append(1.0 / max(float((0.5 * win.square().sum()).sqrt()), 1e-8))
 
-    def forward(self, prediction: torch.Tensor, target: torch.Tensor, mixture: torch.Tensor) -> torch.Tensor:
-        pred_flat = prediction.reshape(-1, prediction.shape[-1]).float()
-        targ_flat = target.reshape(-1, target.shape[-1]).float()
+    def forward(self, pred_vocal: torch.Tensor, target_vocal: torch.Tensor, mixture: torch.Tensor) -> torch.Tensor:
+        pred_flat = pred_vocal.reshape(-1, pred_vocal.shape[-1]).float()
+        targ_flat = target_vocal.reshape(-1, target_vocal.shape[-1]).float().detach()
         mix_flat = mixture.reshape(-1, mixture.shape[-1]).float().detach()
-        n = pred_flat.shape[0]
-        all_flat = torch.cat((pred_flat, targ_flat, mix_flat), dim=0)
+        n = targ_flat.shape[0]
+        ref_flat = torch.cat((targ_flat, mix_flat), dim=0)
+        lead = pred_vocal.shape[:-1]
         total = pred_flat.new_tensor(0.0)
         for i, (n_fft, hop_length, win_length) in enumerate(self.resolutions):
             win = getattr(self, f"window_{i}")
             pw = getattr(self, f"parseval_{i}")
-            win_norm = (0.5 * win.square().sum()).sqrt().clamp_min(1e-8)
-            all_spec = torch.stft(all_flat, n_fft=n_fft, hop_length=hop_length, win_length=win_length, window=win, center=True, pad_mode="constant", return_complex=True) / win_norm
-            f, t = all_spec.shape[-2:]
-            total = total + _mixture_weighted_complex_stft_mse(
-                all_spec[:n].reshape(*prediction.shape[:-1], f, t),
-                all_spec[n : 2 * n].reshape(*target.shape[:-1], f, t),
-                all_spec[2 * n :].reshape(*mixture.shape[:-1], f, t),
-                pw,
-            )
+            scale = self.inv_win_norms[i]
+            pred_v = (torch.stft(pred_flat, n_fft=n_fft, hop_length=hop_length, win_length=win_length, window=win, center=True, pad_mode="constant", return_complex=True) * scale)
+            with torch.no_grad():
+                ref_spec = torch.stft(ref_flat, n_fft=n_fft, hop_length=hop_length, win_length=win_length, window=win, center=True, pad_mode="constant", return_complex=True) * scale
+            f, t = pred_v.shape[-2:]
+            pred_v = pred_v.reshape(*lead, f, t)
+            targ_v = ref_spec[:n].reshape(*lead, f, t)
+            mix_s = ref_spec[n:].reshape(*lead, f, t)
+
+            mix_rms = ((mix_s.real.square() + mix_s.imag.square()) * pw).mean(dim=(1, 2, 3)).clamp_min(1e-24).sqrt()
+            diff_v = pred_v - targ_v
+            complex_l1 = (((diff_v.real.square() + diff_v.imag.square() + 1e-12).sqrt() * pw).mean(dim=(1, 2, 3)) / mix_rms).mean()
+
+            pred_o = mix_s - pred_v
+            targ_o = mix_s - targ_v
+            pred_v_mag = (pred_v.real.square() + pred_v.imag.square() + 1e-12).sqrt()
+            targ_v_mag = (targ_v.real.square() + targ_v.imag.square() + 1e-12).sqrt()
+            pred_o_mag = (pred_o.real.square() + pred_o.imag.square() + 1e-12).sqrt()
+            targ_o_mag = (targ_o.real.square() + targ_o.imag.square() + 1e-12).sqrt()
+            mag_l1 = 0.5 * (
+                (((pred_v_mag - targ_v_mag).abs() * pw).mean(dim=(1, 2, 3)) + ((pred_o_mag - targ_o_mag).abs() * pw).mean(dim=(1, 2, 3))) / mix_rms
+            ).mean()
+            total = total + 0.5 * (complex_l1 + mag_l1)
         return total / len(self.resolutions)
 
 
@@ -449,44 +443,33 @@ class SeparationLoss(nn.Module):
         self.config = config
         self.mrstft = MultiResolutionSTFTLoss()
         self.register_buffer("window", torch.hann_window(config["win_length"]), persistent=False)
-        self.register_buffer("main_parseval", _parseval_bin_weights(config["n_fft"] // 2 + 1), persistent=False)
 
     def compute_from_estimates(
         self,
         estimates: torch.Tensor,
-        mixture_spec: torch.Tensor,
         target_audio: torch.Tensor,
         mixture_audio: torch.Tensor,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        estimates = estimates.to(torch.complex64)
-        mixture_spec = mixture_spec.to(torch.complex64)
-        target_audio = target_audio.float()
+        vocal_est = estimates[:, 0].to(torch.complex64)
+        target_vocal = target_audio[:, 0].float()
         mixture_audio = mixture_audio.float()
         mix_power = mixture_audio.square().mean(dim=(-2, -1)).detach()
 
-        pred_audio = make_istft(estimates, target_audio.shape[-1], self.config["n_fft"], self.config["hop_length"], self.config["win_length"], self.window)
-        vocal_target_spec = make_stft(target_audio[:, 0], self.config["n_fft"], self.config["hop_length"], self.config["win_length"], self.window)
-        target_specs = torch.stack((vocal_target_spec, mixture_spec - vocal_target_spec), dim=1)
-
+        pred_vocal = make_istft(vocal_est, target_vocal.shape[-1], self.config["n_fft"], self.config["hop_length"], self.config["win_length"], self.window)
         mix_mid, mix_side = mid_side(mixture_audio)
         mid_anchor = torch.maximum(mix_mid.square().mean(dim=-1), 0.05 * mix_power).detach()
         side_anchor = torch.maximum(mix_side.square().mean(dim=-1), 0.05 * mix_power).detach()
 
-        wave_loss = mixture_normalized_wave_mse(pred_audio, target_audio, mix_power)
-        pred_mid, pred_side = mid_side(pred_audio)
-        true_mid, true_side = mid_side(target_audio)
+        wave_loss = mixture_normalized_wave_mse(pred_vocal, target_vocal, mix_power)
+        pred_mid, pred_side = mid_side(pred_vocal)
+        true_mid, true_side = mid_side(target_vocal)
         midside_loss = 0.5 * (
             mixture_normalized_wave_mse(pred_mid, true_mid, mid_anchor)
             + mixture_normalized_wave_mse(pred_side, true_side, side_anchor)
         )
-        mrstft_loss = self.mrstft(pred_audio, target_audio, mixture_audio)
-
-        win_norm = (0.5 * self.window.square().sum()).sqrt().clamp_min(1e-8)
-        main_stft_loss = _mixture_weighted_complex_stft_mse(
-            estimates / win_norm, target_specs / win_norm, mixture_spec / win_norm, self.main_parseval
-        )
-        total = wave_loss + 0.50 * main_stft_loss + 0.50 * mrstft_loss + 0.10 * midside_loss
-        return total, {"wave": wave_loss.detach(), "stft": main_stft_loss.detach(), "mr": mrstft_loss.detach()}
+        mrstft_loss = self.mrstft(pred_vocal, target_vocal, mixture_audio)
+        total = wave_loss + 0.10 * midside_loss + 0.10 * mrstft_loss
+        return total, {"wave": wave_loss.detach(), "ms": midside_loss.detach(), "mr": mrstft_loss.detach()}
 
 
 @dataclass(frozen=True)
@@ -660,16 +643,17 @@ class EMA:
         self.model = model
         self.decay = decay
         self.updates = 0
-        self.shadow = {n: p.detach().float().clone() for n, p in model.named_parameters() if p.requires_grad}
+        named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        self.shadow = {n: p.detach().float().clone() for n, p in named}
+        self._shadow_list = [self.shadow[n] for n, _ in named]
+        self._param_list = [p.detach() for _, p in named]
         self.backup: dict[str, torch.Tensor] = {}
 
     @torch.no_grad()
     def update(self) -> None:
         self.updates += 1
         decay = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
-        pairs = [(self.shadow[n], p.detach().float()) for n, p in self.model.named_parameters() if p.requires_grad]
-        shadow_t, param_t = zip(*pairs)
-        torch._foreach_lerp_(shadow_t, param_t, 1.0 - decay)
+        torch._foreach_lerp_(self._shadow_list, self._param_list, 1.0 - decay)
 
     @contextlib.contextmanager
     def average_parameters(self):
@@ -914,7 +898,6 @@ def train(
         model.train()
         acc_loss = torch.zeros((), device=device)
         metrics: dict[str, torch.Tensor] = {}
-        ok = True
 
         for _ in range(args.grad_accumulation):
             try:
@@ -928,16 +911,9 @@ def train(
 
             with autocast_context(device, args.precision):
                 estimates = model.estimate_specs(mixture_spec)
-            loss, metrics = loss_module.compute_from_estimates(estimates, mixture_spec, target_audio, mixture_audio)
-            if not torch.isfinite(loss):
-                optimizer.zero_grad(set_to_none=True)
-                ok = False
-                break
+            loss, metrics = loss_module.compute_from_estimates(estimates, target_audio, mixture_audio)
             scaler.scale(loss / args.grad_accumulation).backward()
             acc_loss.add_(loss.detach())
-
-        if not ok:
-            continue
 
         scaler.unscale_(optimizer)
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=False)
@@ -952,11 +928,13 @@ def train(
         ema.update()
 
         step += 1
-        step_loss = float(acc_loss.div_(args.grad_accumulation))
+        step_loss, gn, w_l, ms_l, m_l = torch.stack(
+            (acc_loss.div(args.grad_accumulation), grad_norm, metrics["wave"], metrics["ms"], metrics["mr"])
+        ).tolist()
         avg_loss = step_loss if step == 1 else 0.995 * avg_loss + 0.005 * step_loss
         lr = optimizer.param_groups[0].get("d", 1.0) * optimizer.param_groups[0]["lr"]
-        progress.set_description(f"Step {step} | loss {step_loss:.4f} | avg {avg_loss:.4f} | lr {lr:.2e} | grad {float(grad_norm):.2f} | best {best_sdr:.4f}", refresh=False)
-        progress.set_postfix({k: f"{float(v):.3f}" for k, v in metrics.items()}, refresh=False)
+        progress.set_description(f"Step {step} | loss {step_loss:.4f} | avg {avg_loss:.4f} | lr {lr:.2e} | grad {gn:.2f} | best {best_sdr:.4f}", refresh=False)
+        progress.set_postfix({"wave": f"{w_l:.3f}", "ms": f"{ms_l:.3f}", "mr": f"{m_l:.3f}"}, refresh=False)
         progress.update(1)
 
         if step % args.checkpoint_steps == 0:
@@ -1006,10 +984,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n_fft", type=int, default=2048)
     p.add_argument("--hop_length", type=int, default=512)
     p.add_argument("--win_length", type=int, default=2048)
-    p.add_argument("--segment_seconds", type=float, default=8.0)
+    p.add_argument("--segment_seconds", type=float, default=12.0)
     p.add_argument("--inference_overlap_seconds", type=float, default=None)
     p.add_argument("--model_dim", type=int, default=256)
-    p.add_argument("--depth", type=int, default=14)
+    p.add_argument("--depth", type=int, default=16)
     p.add_argument("--num_heads", type=int, default=8)
     p.add_argument("--ffn_mult", type=float, default=8.0 / 3.0)
     p.add_argument("--drop_path", type=float, default=0.0)
@@ -1025,7 +1003,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint_steps", type=int, default=8_000)
     p.add_argument("--grad_clip", type=float, default=1.0)
     p.add_argument("--ema_decay", type=float, default=0.9996)
-    p.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="fp32")
+    p.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
     return p
 
 
@@ -1038,9 +1016,9 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
-        torch.set_float32_matmul_precision("highest")
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     args.segment_samples = int(round(args.segment_seconds * args.sample_rate))
     args.inference_overlap = int(round(args.inference_overlap_seconds * args.sample_rate))
