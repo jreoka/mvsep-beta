@@ -25,9 +25,9 @@ DEFAULT_MODEL_CONFIG: dict[str, Any] = {
     "n_fft": 2048,
     "hop_length": 512,
     "win_length": 2048,
-    "segment_samples": 352_800,
+    "segment_samples": 529_200,
     "dim": 256,
-    "depth": 14,
+    "depth": 16,
     "num_heads": 8,
     "ffn_mult": 8.0 / 3.0,
     "drop_path": 0.0,
@@ -166,9 +166,9 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
     default_device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(args.device if args.device is not None else default_device)
     if device.type == "cuda":
-        torch.set_float32_matmul_precision("highest")
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         if args.precision == "bf16" and not torch.cuda.is_bf16_supported():
             print("CUDA device lacks BF16 support; falling back to FP16.")
             args.precision = "fp16"
@@ -253,10 +253,15 @@ def process_dataset(args: argparse.Namespace) -> Path:
     mvsep, model, device, checkpoint, model_script = load_model(args)
     config = model.config
     sample_rate = config["sample_rate"]
+    if args.segment_seconds is None:
+        chunk_size = int(config["segment_samples"])
+        segment_seconds = chunk_size / sample_rate
+    else:
+        segment_seconds = args.segment_seconds
+        chunk_size = int(round(segment_seconds * sample_rate))
     overlap_seconds = (
-        0.50 * args.segment_seconds if args.overlap_seconds is None else args.overlap_seconds
+        0.50 * segment_seconds if args.overlap_seconds is None else args.overlap_seconds
     )
-    chunk_size = int(round(args.segment_seconds * sample_rate))
     overlap = int(round(overlap_seconds * sample_rate))
     if chunk_size < config["win_length"]:
         raise ValueError("--segment-seconds is too short for the checkpoint STFT window.")
@@ -268,7 +273,7 @@ def process_dataset(args: argparse.Namespace) -> Path:
     print(f"Checkpoint: {checkpoint}")
     print(
         f"Inference: device={device}, precision={args.precision}, "
-        f"segment={args.segment_seconds:g}s, overlap={overlap_seconds:g}s, "
+        f"segment={segment_seconds:g}s, overlap={overlap_seconds:g}s, "
         f"compile={args.compile}"
     )
     print(f"Output stems: {', '.join(args.stems)}")
@@ -372,19 +377,24 @@ def build_parser() -> argparse.ArgumentParser:
             "unquantized model output."
         ),
     )
-    parser.add_argument("--segment-seconds", type=float, default=8.0)
+    parser.add_argument(
+        "--segment-seconds",
+        type=float,
+        default=None,
+        help="Sliding-window segment length in seconds (default: checkpoint segment_samples, or 12.0s).",
+    )
     parser.add_argument(
         "--overlap-seconds",
         type=float,
         default=None,
-        help="Sliding-window overlap in seconds (default: 0.50 * --segment-seconds).",
+        help="Sliding-window overlap in seconds (default: 0.50 * segment length).",
     )
     parser.add_argument(
         "--compile",
         action="store_true",
         help="Compile encoder layers with torch.compile.",
     )
-    parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="fp32")
+    parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument("--device", default=None, help="Torch device, for example cuda or cpu.")
     parser.add_argument(
         "--expected-songs",
@@ -400,13 +410,15 @@ def main() -> None:
     args = build_parser().parse_args()
     if args.expected_songs <= 0:
         raise ValueError("--expected-songs must be positive.")
-    if args.segment_seconds <= 0.0:
+    if args.segment_seconds is not None and args.segment_seconds <= 0.0:
         raise ValueError("--segment-seconds must be positive.")
-    if args.overlap_seconds is None:
-        args.overlap_seconds = 0.50 * args.segment_seconds
-    if args.overlap_seconds < 0.0:
+    if args.overlap_seconds is not None and args.overlap_seconds < 0.0:
         raise ValueError("--overlap-seconds cannot be negative.")
-    if args.overlap_seconds >= args.segment_seconds:
+    if (
+        args.segment_seconds is not None
+        and args.overlap_seconds is not None
+        and args.overlap_seconds >= args.segment_seconds
+    ):
         raise ValueError("--overlap-seconds must be smaller than --segment-seconds.")
     if len(args.stems) != len(set(args.stems)):
         raise ValueError("--stems cannot contain duplicates.")
