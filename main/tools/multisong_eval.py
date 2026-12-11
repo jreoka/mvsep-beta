@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import gc
 import os
 import re
 import sys
@@ -9,7 +8,7 @@ import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 
 SONG_PATTERN = re.compile(
@@ -20,6 +19,20 @@ MVSEP_TO_MODEL_STEM = {"vocals": "vocals", "instrum": "other"}
 OUTPUT_FORMATS = {
     "wav": ("WAV", "FLOAT"),
     "flac": ("FLAC", "PCM_24"),
+}
+DEFAULT_MODEL_CONFIG: dict[str, Any] = {
+    "sample_rate": 44_100,
+    "n_fft": 2048,
+    "hop_length": 512,
+    "win_length": 2048,
+    "segment_samples": 352_800,
+    "dim": 256,
+    "depth": 14,
+    "num_heads": 8,
+    "ffn_mult": 8.0 / 3.0,
+    "drop_path": 0.0,
+    "use_checkpoint": False,
+    "architecture": "bs124_rope_transformer",
 }
 
 
@@ -48,11 +61,7 @@ def discover_mixtures(dataset_dir: Path, expected_songs: int) -> list[Mixture]:
                 f"Duplicate song_{number:03d}_mixture files: "
                 f"{by_number[number].path} and {path}"
             )
-        by_number[number] = Mixture(
-            number=number,
-            prefix=f"song_{number:03d}",
-            path=path,
-        )
+        by_number[number] = Mixture(number=number, prefix=f"song_{number:03d}", path=path)
 
     mixtures = sorted(by_number.values(), key=lambda item: item.number)
     if len(mixtures) != expected_songs:
@@ -92,21 +101,14 @@ def validate_archive(
         if actual != expected:
             missing = sorted(expected - actual)
             extra = sorted(actual - expected)
-            raise RuntimeError(
-                f"Invalid archive; missing={missing[:3]}, extra={extra[:3]}"
-            )
+            raise RuntimeError(f"Invalid archive; missing={missing[:3]}, extra={extra[:3]}")
         bad_entry = archive.testzip()
         if bad_entry is not None:
             raise RuntimeError(f"Corrupt ZIP entry: {bad_entry}")
 
 
 def load_mvsep_module() -> tuple[Any, Path, Path]:
-    """Import the sibling/parent ``mvsep.py`` training module.
-
-    The evaluator first looks next to itself, then one directory above it. This
-    supports both a flat project layout and a ``tools/`` subdirectory layout
-    without requiring a separate model-script CLI option.
-    """
+    """Import the sibling or parent ``mvsep.py`` module."""
     evaluator_dir = Path(__file__).resolve().parent
     candidates = (evaluator_dir / "mvsep.py", evaluator_dir.parent / "mvsep.py")
     model_script = next((path for path in candidates if path.is_file()), None)
@@ -124,100 +126,6 @@ def load_mvsep_module() -> tuple[Any, Path, Path]:
     return mvsep, main_dir, model_script
 
 
-def _checkpoint_step_from_name(path: Path) -> int:
-    match = re.search(r"step_(\d+)", path.name)
-    return int(match.group(1)) if match else -1
-
-
-def _default_model_config(mvsep: Any) -> Any:
-    try:
-        return mvsep.ModelConfig(use_checkpoint=False)
-    except ValueError:
-        default_dim = int(
-            mvsep.ModelConfig.__dataclass_fields__["dim"].default
-        )
-        num_heads = max(1, default_dim // 32) if default_dim % 32 == 0 else 8
-        return mvsep.ModelConfig(num_heads=num_heads, use_checkpoint=False)
-
-
-def checkpoint_matches_current_architecture(path: Path, mvsep: Any) -> bool:
-    """Accept checkpoints from this architecture without assuming default width/depth."""
-    try:
-        data = mvsep.torch.load(path, map_location="cpu", weights_only=False)
-    except Exception as error:
-        print(f"Ignoring unreadable checkpoint {path}: {error}")
-        return False
-
-    try:
-        if not isinstance(data, dict):
-            return False
-        config = data.get("model_config")
-        if not isinstance(config, dict):
-            return False
-
-        # Mirror mvsep's own checkpoint pickers: require at least the current
-        # CHECKPOINT_FORMAT_VERSION as well as a valid ModelConfig and exact
-        # StemSeparator state-dict match so stale checkpoints are skipped during
-        # auto-selection rather than failing inside load_inference_weights.
-        expected_format = getattr(mvsep, "CHECKPOINT_FORMAT_VERSION", None)
-        if (
-            expected_format is not None
-            and data.get("checkpoint_format_version", 0) < expected_format
-        ):
-            return False
-
-        expected = _default_model_config(mvsep)
-        if config.get("architecture") != expected.architecture:
-            return False
-        if config.get("num_bands", expected.num_bands) != expected.num_bands:
-            return False
-        if tuple(data.get("stems", ())) != tuple(mvsep.STEMS):
-            return False
-
-        expected_metric = getattr(mvsep, "VALIDATION_METRIC", None)
-        saved_metric = data.get("validation_metric")
-        if expected_metric is not None and saved_metric not in (None, expected_metric):
-            return False
-
-        state = data.get("ema_state_dict") or data.get("model_state_dict")
-        if not isinstance(state, dict) or not state:
-            return False
-
-        valid_fields = mvsep.ModelConfig.__dataclass_fields__.keys()
-        filtered = {
-            key: value for key, value in config.items() if key in valid_fields
-        }
-        filtered["use_checkpoint"] = False
-        try:
-            parsed_config = mvsep.ModelConfig(**filtered)
-        except (TypeError, ValueError):
-            return False
-
-        probe_model = mvsep.StemSeparator(parsed_config)
-        expected_state = probe_model.state_dict()
-        incoming_state = mvsep.clean_state_dict(state)
-        if len(incoming_state) != len(expected_state):
-            return False
-        if any(
-            key not in incoming_state
-            or incoming_state[key].shape != expected_tensor.shape
-            for key, expected_tensor in expected_state.items()
-        ):
-            return False
-        return True
-    finally:
-        del data
-        gc.collect()
-
-
-def compatible_checkpoints(folder: Path, mvsep: Any, pattern: str) -> list[Path]:
-    return [
-        path
-        for path in folder.glob(pattern)
-        if path.is_file() and checkpoint_matches_current_architecture(path, mvsep)
-    ]
-
-
 def resolve_checkpoint(args: argparse.Namespace, main_dir: Path, mvsep: Any) -> Path:
     if args.checkpoint is not None:
         checkpoint = args.checkpoint.expanduser().resolve()
@@ -225,48 +133,19 @@ def resolve_checkpoint(args: argparse.Namespace, main_dir: Path, mvsep: Any) -> 
             raise FileNotFoundError(f"Checkpoint file does not exist: {checkpoint}")
         return checkpoint
 
-    if args.latest:
-        raw_candidates = [
-            path
-            for path in (main_dir / "ckpts").glob("checkpoint_step_*.pt")
-            if path.is_file()
-        ]
-        raw_candidates.sort(
-            key=lambda path: (_checkpoint_step_from_name(path), path.stat().st_mtime),
-            reverse=True,
-        )
-        for candidate in raw_candidates:
-            if checkpoint_matches_current_architecture(candidate, mvsep):
-                return candidate.resolve()
-        selection = "latest compatible ckpts checkpoint"
-    else:
-        scored: list[tuple[float, int, float, Path]] = []
-        for path in (main_dir / "best_ckpts").glob("*.pt"):
-            if not path.is_file():
-                continue
-            score = mvsep.checkpoint_sdr_from_path(path)
-            if score is not None:
-                scored.append(
-                    (
-                        float(score),
-                        _checkpoint_step_from_name(path),
-                        path.stat().st_mtime,
-                        path,
-                    )
-                )
-        scored.sort(key=lambda item: item[:3], reverse=True)
-        for _score, _step, _mtime, candidate in scored:
-            if checkpoint_matches_current_architecture(candidate, mvsep):
-                return candidate.resolve()
-        selection = "best compatible checkpoint"
-
-    raise FileNotFoundError(
-        f"Could not find the {selection}. Pass its path with --checkpoint."
+    found = (
+        mvsep.find_latest_checkpoint(str(main_dir / "ckpts"))
+        if args.latest
+        else mvsep.find_best_checkpoint(str(main_dir / "best_ckpts"))
     )
+    if found is None:
+        kind = "latest ckpts checkpoint" if args.latest else "best checkpoint"
+        raise FileNotFoundError(f"Could not find the {kind}. Pass its path with --checkpoint.")
+    return Path(found).resolve()
 
 
 def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
-    """Load the reviewed separator module and its inference checkpoint."""
+    """Load the separator module and inference checkpoint."""
     mvsep, main_dir, model_script = load_mvsep_module()
     if tuple(mvsep.STEMS) != ("vocals", "other"):
         raise RuntimeError(
@@ -275,70 +154,46 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         )
 
     checkpoint = resolve_checkpoint(args, main_dir, mvsep)
-    fallback = _default_model_config(mvsep)
-    config = mvsep.inspect_checkpoint_config(str(checkpoint), fallback)
-    config.use_checkpoint = False
-
-    if hasattr(args, "segment_seconds"):
-        overlap_seconds = (
-            0.50 * args.segment_seconds
-            if getattr(args, "overlap_seconds", None) is None
-            else args.overlap_seconds
-        )
-        chunk_size = int(round(args.segment_seconds * config.sample_rate))
-        overlap = int(round(overlap_seconds * config.sample_rate))
-        if chunk_size < config.win_length:
-            raise ValueError(
-                "--segment-seconds is too short for the checkpoint STFT window."
-            )
-        if overlap < 0 or overlap >= chunk_size:
-            raise ValueError(
-                "--overlap-seconds must be non-negative and shorter than the segment."
-            )
-
     torch = mvsep.torch
+    ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
+
+    config = dict(DEFAULT_MODEL_CONFIG)
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("model_config"), dict):
+        saved = ckpt["model_config"]
+        config.update({k: saved[k] for k in config if k in saved})
+    config["use_checkpoint"] = False
+
     default_device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(args.device if args.device is not None else default_device)
     if device.type == "cuda":
-        # Match mvsep.py: enforce true 23-bit IEEE fp32 (disable 10-bit TF32).
         torch.set_float32_matmul_precision("highest")
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
-    elif args.precision != "fp32":
-        print(
-            f"{device.type.upper()} inference uses FP32; ignoring --precision={args.precision}."
-        )
-        args.precision = "fp32"
-
-    if device.type == "cuda" and args.precision == "bf16":
-        if not torch.cuda.is_bf16_supported():
+        if args.precision == "bf16" and not torch.cuda.is_bf16_supported():
             print("CUDA device lacks BF16 support; falling back to FP16.")
             args.precision = "fp16"
+    elif args.precision != "fp32":
+        print(f"{device.type.upper()} inference uses FP32; ignoring --precision={args.precision}.")
+        args.precision = "fp32"
 
     model = mvsep.StemSeparator(config)
-    parameter_count = sum(parameter.numel() for parameter in model.parameters())
-    split_count = sum(
-        parameter.numel() for parameter in model.band_split.parameters()
+    state = (
+        ckpt.get("ema_state_dict") or ckpt.get("model_state_dict") or ckpt
+        if isinstance(ckpt, dict)
+        else ckpt
     )
-    encoder_count = sum(
-        parameter.numel() for parameter in model.encoder.parameters()
-    )
-    mask_count = sum(
-        parameter.numel() for parameter in model.mask_head.parameters()
-    )
+    model.load_state_dict(mvsep.clean_state_dict(state))
+    del ckpt, state
+
+    param_count = sum(p.numel() for p in model.parameters())
     print(
-        f"{config.num_bands}-band Residual SubRoFormer "
-        f"(1 pre + {config.depth}x axial[unpatched] + 1 post @ dim={config.dim}) "
-        f"parameters: {parameter_count / 1e6:.2f}M (split: {split_count / 1e6:.2f}M, "
-        f"encoder: {encoder_count / 1e6:.2f}M, mask head: {mask_count / 1e6:.2f}M)"
+        f"{mvsep.NUM_BANDS}-band RoPE Transformer "
+        f"(depth={config['depth']}, dim={config['dim']}) "
+        f"parameters: {param_count / 1e6:.2f}M"
     )
-    mvsep.load_inference_weights(model, str(checkpoint))
     model.to(device).eval()
-    if getattr(args, "compile", False):
-        if hasattr(model, "compile_modules"):
-            model.compile_modules(mode="default")
-        else:
-            model.encoder.compile_layers(mode="default")
+    if args.compile:
+        model.encoder.compile_layers(mode="default")
     return mvsep, model, device, checkpoint, model_script
 
 
@@ -383,7 +238,7 @@ def write_prediction(
         temporary_path.unlink(missing_ok=True)
 
 
-def process_dataset(args: argparse.Namespace) -> list[Path]:
+def process_dataset(args: argparse.Namespace) -> Path:
     mixtures = discover_mixtures(args.dataset_dir, args.expected_songs)
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -397,19 +252,16 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
 
     mvsep, model, device, checkpoint, model_script = load_model(args)
     config = model.config
+    sample_rate = config["sample_rate"]
     overlap_seconds = (
-        0.50 * args.segment_seconds
-        if getattr(args, "overlap_seconds", None) is None
-        else args.overlap_seconds
+        0.50 * args.segment_seconds if args.overlap_seconds is None else args.overlap_seconds
     )
-    chunk_size = int(round(args.segment_seconds * config.sample_rate))
-    overlap = int(round(overlap_seconds * config.sample_rate))
-    if chunk_size < config.win_length:
+    chunk_size = int(round(args.segment_seconds * sample_rate))
+    overlap = int(round(overlap_seconds * sample_rate))
+    if chunk_size < config["win_length"]:
         raise ValueError("--segment-seconds is too short for the checkpoint STFT window.")
     if overlap < 0 or overlap >= chunk_size:
         raise ValueError("--overlap-seconds must be non-negative and shorter than the segment.")
-    mask_deadzone = float(getattr(args, "mask_deadzone", 0.0))
-    use_compile = bool(getattr(args, "compile", False))
 
     print(f"Dataset: {len(mixtures)} mixtures from {args.dataset_dir.resolve()}")
     print(f"Model script: {model_script}")
@@ -417,13 +269,12 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
     print(
         f"Inference: device={device}, precision={args.precision}, "
         f"segment={args.segment_seconds:g}s, overlap={overlap_seconds:g}s, "
-        f"mask_deadzone={mask_deadzone:g}, compile={use_compile}"
+        f"compile={args.compile}"
     )
     print(f"Output stems: {', '.join(args.stems)}")
 
     temporary_archive = temporary_archive_path(output_dir)
     temporary_audio_dir = Path(tempfile.gettempdir())
-    completed: list[Path] = []
     try:
         with zipfile.ZipFile(
             temporary_archive,
@@ -431,9 +282,8 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
             compression=zipfile.ZIP_STORED,
             allowZip64=True,
         ) as archive:
-            progress: Iterable[Mixture] = mvsep.tqdm(mixtures, desc="Multisong")
-            for mixture in progress:
-                audio = mvsep.read_input_audio(str(mixture.path), config.sample_rate)
+            for mixture in mvsep.tqdm(mixtures, desc="Multisong"):
+                audio = mvsep.load_stereo(str(mixture.path), sample_rate)
                 predictions = mvsep.separate_tensor(
                     model,
                     audio,
@@ -442,32 +292,29 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
                     device=device,
                     precision=args.precision,
                     show_progress=False,
-                    mask_deadzone=mask_deadzone,
                 )
                 by_model_stem = dict(zip(mvsep.STEMS, predictions))
-                selected_predictions: dict[str, Any] = {}
+                selected: dict[str, Any] = {}
                 for mvsep_stem in args.stems:
-                    model_stem = MVSEP_TO_MODEL_STEM[mvsep_stem]
-                    prediction = by_model_stem[model_stem]
+                    prediction = by_model_stem[MVSEP_TO_MODEL_STEM[mvsep_stem]]
                     if not mvsep.torch.isfinite(prediction).all():
                         raise RuntimeError(
                             f"Non-finite samples in {mixture.path} ({mvsep_stem})."
                         )
-                    selected_predictions[mvsep_stem] = prediction.detach().float().cpu()
+                    selected[mvsep_stem] = prediction.detach().float().cpu()
                 del by_model_stem, predictions, audio
 
-                for mvsep_stem, cpu_prediction in selected_predictions.items():
-                    entry_name = f"{mixture.prefix}_{mvsep_stem}.{args.format}"
+                for mvsep_stem, cpu_prediction in selected.items():
                     write_prediction(
                         archive,
                         cpu_prediction,
-                        config.sample_rate,
-                        entry_name,
+                        sample_rate,
+                        f"{mixture.prefix}_{mvsep_stem}.{args.format}",
                         args.format,
                         temporary_audio_dir,
                         mvsep.sf,
                     )
-                del selected_predictions
+                del selected
 
         validate_archive(
             temporary_archive,
@@ -476,12 +323,11 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
             extension=args.format,
         )
         os.replace(temporary_archive, final_path)
-        completed.append(final_path)
     except BaseException:
         temporary_archive.unlink(missing_ok=True)
         raise
 
-    return completed
+    return final_path
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -500,12 +346,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--checkpoint",
         type=Path,
         default=None,
-        help="Checkpoint to evaluate (default: highest-SDR compatible checkpoint in best_ckpts).",
+        help="Checkpoint to evaluate (default: highest-SDR checkpoint in best_ckpts).",
     )
     parser.add_argument(
         "--latest",
         action="store_true",
-        help="Use the latest compatible ckpts/checkpoint_step_*.pt instead of best_ckpts.",
+        help="Use the latest ckpts/checkpoint_step_*.pt instead of best_ckpts.",
     )
     parser.add_argument("--output-dir", type=Path, default=Path("."))
     parser.add_argument("--archive-prefix", default="multisong")
@@ -526,7 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
             "unquantized model output."
         ),
     )
-    parser.add_argument("--segment-seconds", type=float, default=8)
+    parser.add_argument("--segment-seconds", type=float, default=8.0)
     parser.add_argument(
         "--overlap-seconds",
         type=float,
@@ -534,19 +380,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sliding-window overlap in seconds (default: 0.50 * --segment-seconds).",
     )
     parser.add_argument(
-        "--mask-deadzone",
-        type=float,
-        default=0.0,
-        help=(
-            "Optional inference soft-threshold on estimated vocal magnitude relative "
-            "to mixture in [0, 1). Default 0.0 avoids active-bin shrinkage and "
-            "preserves maximum SDR."
-        ),
-    )
-    parser.add_argument(
         "--compile",
         action="store_true",
-        help="Compile separator modules with torch.compile.",
+        help="Compile encoder layers with torch.compile.",
     )
     parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="fp32")
     parser.add_argument("--device", default=None, help="Torch device, for example cuda or cpu.")
@@ -572,14 +408,11 @@ def main() -> None:
         raise ValueError("--overlap-seconds cannot be negative.")
     if args.overlap_seconds >= args.segment_seconds:
         raise ValueError("--overlap-seconds must be smaller than --segment-seconds.")
-    if args.mask_deadzone < 0.0 or args.mask_deadzone >= 1.0:
-        raise ValueError("--mask-deadzone must be in [0, 1).")
     if len(args.stems) != len(set(args.stems)):
         raise ValueError("--stems cannot contain duplicates.")
 
-    outputs = process_dataset(args)
-    for path in outputs:
-        print(f"Created {path} ({path.stat().st_size / (1024**3):.2f} GiB)")
+    output_path = process_dataset(args)
+    print(f"Created {output_path} ({output_path.stat().st_size / (1024**3):.2f} GiB)")
 
 
 if __name__ == "__main__":
