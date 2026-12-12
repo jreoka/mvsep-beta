@@ -929,18 +929,26 @@ class BandMaskGroup(nn.Module):
         h = h + F.silu(self.fc2(self.norm2(h)))
 
         # Compute final filter tap projections in fp32 to avoid bf16 -48 dB mantissa steps
-        if self.bottleneck_dim > 0 and self.bottleneck_weight is not None:
-            bn = torch.einsum("btnh,nhr->btnr", h, self.bottleneck_weight)
-            bn = F.glu(bn.float() + self.bottleneck_bias[None, None].float(), dim=-1)
-            raw = (
-                torch.einsum("btnr,nrq->btnq", bn, self.output_weight.float())
-                + self.output_bias[None, None].float()
-            )
-        else:
-            raw = torch.einsum(
-                "btnh,nhq->btnq", h.float(), self.output_weight.float()
-            )
-            raw = F.glu(raw + self.output_bias[None, None].float(), dim=-1)
+        device_type = h.device.type
+        no_autocast = (
+            torch.amp.autocast(device_type=device_type, enabled=False)
+            if device_type in ("cuda", "cpu")
+            else contextlib.nullcontext()
+        )
+        with no_autocast:
+            h_f = h.float()
+            if self.bottleneck_dim > 0 and self.bottleneck_weight is not None:
+                bn = torch.einsum("btnh,nhr->btnr", h_f, self.bottleneck_weight.float())
+                bn = F.glu(bn + self.bottleneck_bias[None, None].float(), dim=-1)
+                raw = (
+                    torch.einsum("btnr,nrq->btnq", bn, self.output_weight.float())
+                    + self.output_bias[None, None].float()
+                )
+            else:
+                raw = torch.einsum(
+                    "btnh,nhq->btnq", h_f, self.output_weight.float()
+                )
+                raw = F.glu(raw + self.output_bias[None, None].float(), dim=-1)
 
         raw = raw.reshape(
             batch,
@@ -2002,7 +2010,7 @@ def apply_bus_compression(targets: torch.Tensor, frame: int = 512) -> torch.Tens
     threshold_db = random.uniform(-28.0, -15.0)
     ratio = random.uniform(1.5, 3.5)
     mix = random.uniform(0.25, 0.65)
-    gain_db = torch.clamp((env_db - threshold_db) * (1.0 - 1.0 / ratio), max=0.0)
+    gain_db = -torch.clamp(env_db - threshold_db, min=0.0) * (1.0 - 1.0 / ratio)
     alpha = random.uniform(0.35, 0.65)
     one_minus_alpha = 1.0 - alpha
     gain_list = gain_db.tolist()
