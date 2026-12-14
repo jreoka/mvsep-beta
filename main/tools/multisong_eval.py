@@ -156,7 +156,7 @@ def checkpoint_matches_current_architecture(path: Path, mvsep: Any) -> bool:
             return False
 
         # Mirror mvsep's own checkpoint pickers: require at least the current
-        # CHECKPOINT_FORMAT_VERSION (v1+ for bs124_conformer_rope_mimo_deepfilter_v4)
+        # CHECKPOINT_FORMAT_VERSION (v1+ for bs124_conformer_rope_mask_v1)
         # as well as a valid ModelConfig and exact ResonantConvGateSeparator
         # state-dict match so stale checkpoints are skipped during auto-selection
         # rather than failing inside load_inference_weights.
@@ -327,8 +327,8 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         parameter.numel() for parameter in model.mask_head.parameters()
     )
     print(
-        f"{config.num_bands}-band Conformer-RoPE + 2x2 MIMO {config.filter_taps}-tap DeepFilter "
-        f"parameters: {parameter_count / 1e6:.2f}M (encoder: {encoder_count / 1e6:.2f}M, "
+        f"{config.num_bands}-band Conformer-RoPE parameters: "
+        f"{parameter_count / 1e6:.2f}M (encoder: {encoder_count / 1e6:.2f}M, "
         f"mask head: {mask_count / 1e6:.2f}M)"
     )
     mvsep.load_inference_weights(model, str(checkpoint))
