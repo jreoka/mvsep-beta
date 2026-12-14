@@ -40,14 +40,13 @@ class ModelConfig:
     num_bands: int = 124
     dim: int = 256
     depth: int = 12
-    num_heads: int = 10
+    num_heads: int = 8
     ffn_mult: float = 3.0
-    filter_taps: int = 3
     dropout: float = 0.0
     drop_path: float = 0.08
     use_checkpoint: bool = True
     time_branch_width: int = 128
-    architecture: str = "bs124_conformer_rope_mimo_deepfilter_v4"
+    architecture: str = "bs124_conformer_rope_mask_v1"
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
@@ -75,15 +74,13 @@ class ModelConfig:
             raise ValueError(f"head_dim ({head_dim}) must be even for RoPE.")
         if self.ffn_mult <= 0.0:
             raise ValueError("ffn_mult must be positive.")
-        if self.filter_taps not in (1, 3, 5):
-            raise ValueError("filter_taps must be one of {1, 3, 5}.")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("dropout must be in [0, 1).")
         if not 0.0 <= self.drop_path < 1.0:
             raise ValueError("drop_path must be in [0, 1).")
         if self.num_bands != 124:
             raise ValueError("This architecture is intentionally fixed at 124 bands.")
-        if self.architecture != "bs124_conformer_rope_mimo_deepfilter_v4":
+        if self.architecture != "bs124_conformer_rope_mask_v1":
             raise ValueError(f"Unsupported architecture {self.architecture!r}.")
         if self.time_branch_width <= 0:
             raise ValueError("time_branch_width must be positive.")
@@ -797,24 +794,6 @@ class BandSplit(nn.Module):
 
 
 class BandMaskGroup(nn.Module):
-    """Per-band MLP with temporal depthwise conv and adaptive SwiGLU bottleneck
-    producing fp32 multi-tap cross-channel (C_out x C_in MIMO) complex deep filters.
-    Full rank is preserved on narrow low-frequency harmonic bands while wide >2 kHz
-    bands use a factorized bottleneck to prevent high-frequency dataset memorization.
-    """
-
-    @staticmethod
-    def _select_bottleneck_dim(band_width: int, hidden_dim: int) -> int:
-        if band_width <= 8:
-            return 0
-        if band_width <= 16:
-            return min(hidden_dim, 160)
-        if band_width <= 32:
-            return min(hidden_dim, 128)
-        if band_width <= 64:
-            return min(hidden_dim, 96)
-        return min(hidden_dim, 64)
-
     def __init__(
         self,
         config: ModelConfig,
@@ -824,15 +803,8 @@ class BandMaskGroup(nn.Module):
     ):
         super().__init__()
         self.audio_channels = config.audio_channels
-        self.filter_taps = config.filter_taps
         self.band_width = band_width
-        self.feature_width = (
-            band_width
-            * self.audio_channels
-            * self.audio_channels
-            * self.filter_taps
-            * 2
-        )
+        self.feature_width = band_width * self.audio_channels * 2
         self.num_group_bands = len(band_ids)
 
         self.register_buffer(
@@ -843,11 +815,6 @@ class BandMaskGroup(nn.Module):
         )
         for local_index, band_id in enumerate(band_ids):
             start, end = bands[band_id]
-            width = end - start
-            if width != band_width:
-                raise ValueError(
-                    f"Band {band_id} width {width} does not match group width {band_width}."
-                )
             freq_indices[local_index] = torch.arange(start, end, dtype=torch.long)
 
         self.register_buffer(
@@ -855,80 +822,31 @@ class BandMaskGroup(nn.Module):
         )
 
         hidden_dim = config.dim
-        self.norm1 = nn.RMSNorm(config.dim)
+        self.norm = nn.RMSNorm(config.dim)
         self.fc1_weight = nn.Parameter(
             torch.empty(self.num_group_bands, config.dim, hidden_dim)
         )
         self.fc1_bias = nn.Parameter(
             torch.zeros(self.num_group_bands, hidden_dim)
         )
-
-        # Group-shared temporal conv + second MLP layer for local phase continuity
-        self.temporal_dwconv = nn.Conv1d(
-            hidden_dim, hidden_dim, kernel_size=3, padding=1, groups=hidden_dim
+        self.fc2_weight = nn.Parameter(
+            torch.empty(self.num_group_bands, hidden_dim, self.feature_width * 2)
         )
-        self.norm2 = nn.RMSNorm(hidden_dim)
-        self.fc2 = nn.Linear(hidden_dim, hidden_dim)
-
-        self.bottleneck_dim = self._select_bottleneck_dim(band_width, hidden_dim)
-        if self.bottleneck_dim > 0:
-            self.bottleneck_weight = nn.Parameter(
-                torch.empty(
-                    self.num_group_bands, hidden_dim, self.bottleneck_dim * 2
-                )
-            )
-            self.bottleneck_bias = nn.Parameter(
-                torch.zeros(self.num_group_bands, self.bottleneck_dim * 2)
-            )
-            self.output_weight = nn.Parameter(
-                torch.empty(
-                    self.num_group_bands, self.bottleneck_dim, self.feature_width
-                )
-            )
-            self.output_bias = nn.Parameter(
-                torch.zeros(self.num_group_bands, self.feature_width)
-            )
-            nn.init.normal_(
-                self.bottleneck_weight, std=1.0 / math.sqrt(hidden_dim)
-            )
-            nn.init.normal_(
-                self.output_weight, std=0.25 / math.sqrt(self.bottleneck_dim)
-            )
-        else:
-            self.register_parameter("bottleneck_weight", None)
-            self.register_parameter("bottleneck_bias", None)
-            self.output_weight = nn.Parameter(
-                torch.empty(
-                    self.num_group_bands, hidden_dim, self.feature_width * 2
-                )
-            )
-            self.output_bias = nn.Parameter(
-                torch.zeros(self.num_group_bands, self.feature_width * 2)
-            )
-            nn.init.normal_(self.output_weight, std=0.25 / math.sqrt(hidden_dim))
-
+        self.fc2_bias = nn.Parameter(
+            torch.zeros(self.num_group_bands, self.feature_width * 2)
+        )
         nn.init.normal_(self.fc1_weight, std=1.0 / math.sqrt(config.dim))
-        nn.init.zeros_(self.temporal_dwconv.bias)
-        nn.init.normal_(self.fc2.weight, std=1.0 / math.sqrt(hidden_dim))
-        nn.init.zeros_(self.fc2.bias)
+        nn.init.normal_(self.fc2_weight, std=0.25 / math.sqrt(hidden_dim))
 
     def forward(
         self,
         x: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        batch, frames, num_bands, _ = x.shape
-        h = self.norm1(x)
-        h = F.silu(
-            torch.einsum("btnd,ndh->btnh", h, self.fc1_weight)
+        batch, frames = x.shape[0], x.shape[1]
+        h = torch.tanh(
+            torch.einsum("btnd,ndh->btnh", self.norm(x), self.fc1_weight)
             + self.fc1_bias[None, None]
         )
-
-        h_t = h.permute(0, 2, 3, 1).reshape(batch * num_bands, h.shape[-1], frames)
-        h_t = self.temporal_dwconv(h_t).reshape(batch, num_bands, h.shape[-1], frames)
-        h = h + h_t.permute(0, 3, 1, 2)
-        h = h + F.silu(self.fc2(self.norm2(h)))
-
-        # Compute final filter tap projections in fp32 to avoid bf16 -48 dB mantissa steps
         device_type = h.device.type
         no_autocast = (
             torch.amp.autocast(device_type=device_type, enabled=False)
@@ -936,38 +854,24 @@ class BandMaskGroup(nn.Module):
             else contextlib.nullcontext()
         )
         with no_autocast:
-            h_f = h.float()
-            if self.bottleneck_dim > 0 and self.bottleneck_weight is not None:
-                bn = torch.einsum("btnh,nhr->btnr", h_f, self.bottleneck_weight.float())
-                bn = F.glu(bn + self.bottleneck_bias[None, None].float(), dim=-1)
-                raw = (
-                    torch.einsum("btnr,nrq->btnq", bn, self.output_weight.float())
-                    + self.output_bias[None, None].float()
-                )
-            else:
-                raw = torch.einsum(
-                    "btnh,nhq->btnq", h_f, self.output_weight.float()
-                )
-                raw = F.glu(raw + self.output_bias[None, None].float(), dim=-1)
+            raw = (
+                torch.einsum("btnh,nhq->btnq", h.float(), self.fc2_weight.float())
+                + self.fc2_bias[None, None].float()
+            )
+            raw = F.glu(raw, dim=-1)
 
-        raw = raw.reshape(
+        source = raw.reshape(
             batch,
             frames,
             self.num_group_bands,
             self.band_width,
             self.audio_channels,
-            self.audio_channels,
-            self.filter_taps,
             2,
-        )
-        # -> [B, C_out, C_in, T, N_group * band_width, taps, 2]
-        source = raw.permute(0, 4, 5, 1, 2, 3, 6, 7).reshape(
+        ).permute(0, 4, 2, 3, 1, 5).reshape(
             batch,
             self.audio_channels,
-            self.audio_channels,
-            frames,
             self.num_group_bands * self.band_width,
-            self.filter_taps,
+            frames,
             2,
         )
         return source, self.flat_freq_indices
@@ -980,126 +884,39 @@ class MaskHead(nn.Module):
         bands: Sequence[tuple[int, int]],
     ):
         super().__init__()
-        self.dim = config.dim
-        self.num_bands = len(bands)
         self.audio_channels = config.audio_channels
-        self.filter_taps = config.filter_taps
-        self.center_tap = config.filter_taps // 2
         self.freq_bins = config.n_fft // 2 + 1
-        self.filter_channels = (
-            self.audio_channels
-            * self.audio_channels
-            * self.filter_taps
-            * 2
-        )
-
-        # Ordered cross-band context conv heals discontinuities across width-group boundaries
-        self.band_context_norm = nn.RMSNorm(config.dim)
-        self.band_context_dw = nn.Conv1d(
-            config.dim, config.dim, kernel_size=5, padding=2, groups=config.dim
-        )
-        self.band_context_pw = nn.Linear(config.dim, config.dim, bias=False)
-        nn.init.zeros_(self.band_context_dw.bias)
-        nn.init.zeros_(self.band_context_pw.weight)
 
         grouped_ids: dict[int, list[int]] = {}
         for band_id, (start, end) in enumerate(bands):
-            band_width = end - start
-            grouped_ids.setdefault(band_width, []).append(band_id)
+            grouped_ids.setdefault(end - start, []).append(band_id)
         self.groups = nn.ModuleList(
             BandMaskGroup(config, bands, ids, band_width)
             for band_width, ids in sorted(grouped_ids.items())
         )
 
-        # Full-resolution (Freq=2049, Time=T) seam-refinement conv smooths bin-level
-        # amplitude/phase across adjacent rectangular BS band boundaries
-        self.seam_dw = nn.Conv2d(
-            self.filter_channels,
-            self.filter_channels,
-            kernel_size=(5, 3),
-            padding=(2, 1),
-            groups=self.filter_channels,
-        )
-        self.seam_pw = nn.Conv2d(
-            self.filter_channels, self.filter_channels, kernel_size=1
-        )
-        nn.init.zeros_(self.seam_dw.bias)
-        nn.init.zeros_(self.seam_pw.weight)
-        nn.init.zeros_(self.seam_pw.bias)
-
-        coverage = torch.zeros(self.freq_bins, dtype=torch.float32)
-        for start, end in bands:
-            coverage[start:end] += 1.0
-        if not torch.all(coverage == 1):
-            raise ValueError("Every frequency bin must be covered by exactly one BS band.")
-
-        # Diagonal 0.5 bias on (c_out == c_in, center_tap, real), 0.0 on cross-channel terms
-        tap_bias = torch.zeros(
-            1,
-            self.audio_channels,
-            self.audio_channels,
-            1,
-            1,
-            self.filter_taps,
-            2,
-            dtype=torch.float32,
-        )
-        for ch in range(self.audio_channels):
-            tap_bias[0, ch, ch, 0, 0, self.center_tap, 0] = 0.5
-        self.register_buffer("tap_bias", tap_bias, persistent=False)
+        mask_bias = torch.zeros(1, 1, 1, 1, 2, dtype=torch.float32)
+        mask_bias[0, 0, 0, 0, 0] = 0.5
+        self.register_buffer("mask_bias", mask_bias, persistent=False)
 
     def forward_real(self, x: torch.Tensor) -> torch.Tensor:
         batch, frames = x.shape[0], x.shape[1]
-        ctx = self.band_context_norm(x).reshape(
-            batch * frames, self.num_bands, self.dim
-        )
-        ctx = F.silu(self.band_context_dw(ctx.transpose(1, 2))).transpose(1, 2)
-        x = x + self.band_context_pw(ctx).reshape(
-            batch, frames, self.num_bands, self.dim
-        )
-
         first_src, first_idx = self.groups[0](x.index_select(2, self.groups[0].band_ids))
         output = first_src.new_zeros(
             batch,
             self.audio_channels,
-            self.audio_channels,
-            frames,
             self.freq_bins,
-            self.filter_taps,
+            frames,
             2,
             dtype=torch.float32,
         )
-        output.index_copy_(4, first_idx, first_src.float())
+        output.index_copy_(2, first_idx, first_src.float())
 
         for group in self.groups[1:]:
-            group_x = x.index_select(2, group.band_ids)
-            source, flat_indices = group(group_x)
-            output.index_copy_(4, flat_indices, source.float())
+            source, flat_indices = group(x.index_select(2, group.band_ids))
+            output.index_copy_(2, flat_indices, source.float())
 
-        # Full-resolution 2D cross-bin seam refinement in fp32
-        device_type = output.device.type
-        no_autocast = (
-            torch.amp.autocast(device_type=device_type, enabled=False)
-            if device_type == "cuda"
-            else contextlib.nullcontext()
-        )
-        with no_autocast:
-            # output: [B, C_out, C_in, T, F, taps, 2] -> [B, 24, F, T]
-            flat_f = output.permute(0, 1, 2, 5, 6, 4, 3).reshape(
-                batch, self.filter_channels, self.freq_bins, frames
-            )
-            flat_f = flat_f + self.seam_pw(F.silu(self.seam_dw(flat_f)))
-            refined = flat_f.reshape(
-                batch,
-                self.audio_channels,
-                self.audio_channels,
-                self.filter_taps,
-                2,
-                self.freq_bins,
-                frames,
-            ).permute(0, 1, 2, 5, 6, 3, 4).contiguous()
-            return refined + self.tap_bias
-
+        return (output + self.mask_bias).contiguous()
 
 class ChannelRMSNorm(nn.Module):
     def __init__(self, channels: int):
@@ -1200,20 +1017,7 @@ class TimeBranch(nn.Module):
         return tokens * self.gate
 
 
-def unfold_stft_taps(spec: torch.Tensor, taps: int) -> torch.Tensor:
-    """Build [B, C, F, T, taps] zero-padded temporal neighborhood around each STFT frame."""
-    if taps == 1:
-        return spec.unsqueeze(-1)
-    pad = taps // 2
-    padded = F.pad(spec, (pad, pad))
-    return padded.unfold(dimension=-1, size=taps, step=1)
-
-
 class ResonantConvGateSeparator(nn.Module):
-    """124-Band Conformer-RoPE + 2x2 MIMO Multi-Tap Complex Deep-Filter Separator.
-    Class name retained for backward API compatibility.
-    """
-
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
@@ -1226,20 +1030,12 @@ class ResonantConvGateSeparator(nn.Module):
         self.encoder = DualPathEncoder(config)
         self.mask_head = MaskHead(config, self.bands)
 
-    def forward_filters_real(
+    def forward_masks_real(
         self,
         mixture_real_imag: torch.Tensor,
-        mixture_audio: torch.Tensor | None = None,
+        mixture_audio: torch.Tensor,
     ) -> torch.Tensor:
         tokens = self.band_split.forward_real(mixture_real_imag)
-        if mixture_audio is None:
-            raise ValueError(
-                "mixture_audio is required: the time branch is always active."
-            )
-        if tokens.shape[2] != self.config.num_bands:
-            raise ValueError(
-                f"Expected {self.config.num_bands} band tokens, got {tokens.shape[2]}."
-            )
         time_tokens = self.time_branch(mixture_audio, tokens.shape[1])
         gate = self.time_band_gate.to(dtype=tokens.dtype, device=tokens.device)
         tokens = tokens + time_tokens.to(dtype=tokens.dtype).unsqueeze(2) * gate
@@ -1249,29 +1045,22 @@ class ResonantConvGateSeparator(nn.Module):
     def forward(
         self,
         mixture_spec: torch.Tensor,
-        mixture_audio: torch.Tensor | None = None,
+        mixture_audio: torch.Tensor,
     ) -> torch.Tensor:
-        """Returns multi-tap MIMO complex vocal filter [B, C_out, C_in, F, T, taps]."""
         mixture_spec_c64 = mixture_spec.to(torch.complex64)
         mixture_real_imag = torch.view_as_real(mixture_spec_c64)
-        vocal_filters_ri = self.forward_filters_real(mixture_real_imag, mixture_audio)
-        return torch.view_as_complex(vocal_filters_ri)
+        vocal_mask_ri = self.forward_masks_real(mixture_real_imag, mixture_audio)
+        return torch.view_as_complex(vocal_mask_ri)
 
     def estimate_specs(
         self,
         mixture_spec: torch.Tensor,
-        mixture_audio: torch.Tensor | None = None,
+        mixture_audio: torch.Tensor,
         mask_deadzone: float = 0.0,
     ) -> torch.Tensor:
         mixture_c64 = mixture_spec.to(torch.complex64)
-        vocal_filters = self(mixture_c64, mixture_audio)
-        neighbors = unfold_stft_taps(mixture_c64, self.config.filter_taps)
-        # 2x2 space-time MIMO Wiener filter: sum across input channels (dim=2) and taps (dim=-1)
-        raw_vocal_est = (
-            (vocal_filters * neighbors.unsqueeze(1))
-            .sum(dim=(2, -1))
-            .unsqueeze(1)
-        )
+        vocal_mask = self(mixture_c64, mixture_audio)
+        raw_vocal_est = (vocal_mask * mixture_c64).unsqueeze(1)
         mix_ref = mixture_c64[:, None]
         if mask_deadzone > 0.0:
             mix_mag = mix_ref.abs()
@@ -1284,7 +1073,6 @@ class ResonantConvGateSeparator(nn.Module):
 
         other_est = mix_ref - vocal_est
         return torch.cat((vocal_est, other_est), dim=1)
-
 
 def power_compress_complex(
     spec: torch.Tensor,
@@ -3552,7 +3340,6 @@ def model_config_from_args(args: argparse.Namespace) -> ModelConfig:
         depth=args.depth,
         num_heads=args.num_heads,
         ffn_mult=args.ffn_mult,
-        filter_taps=args.filter_taps,
         dropout=args.dropout,
         drop_path=args.drop_path,
         use_checkpoint=args.ckpt,
@@ -3623,7 +3410,7 @@ def read_input_audio(path: str, sample_rate: int) -> torch.Tensor:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="124-band Conformer-RoPE + 2x2 MIMO 3-Tap Deep-Filter MVSEP Separator"
+        description="124-band Conformer-RoPE MVSEP Separator"
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--train", action="store_true")
@@ -3660,7 +3447,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Attention heads (default: model_dim // 32 for 32-d FlashAttention heads).",
     )
     parser.add_argument("--ffn_mult", type=float, default=3.0)
-    parser.add_argument("--filter_taps", type=int, default=3, choices=(1, 3, 5))
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--drop_path", type=float, default=0.08)
     parser.add_argument(
@@ -3837,7 +3623,7 @@ def main() -> None:
         parameter.numel() for parameter in model.mask_head.parameters()
     )
     print(
-        f"124-band Conformer-RoPE + 2x2 MIMO {config.filter_taps}-tap DeepFilter parameters: "
+        f"124-band Conformer-RoPE parameters: "
         f"{parameter_count / 1e6:.2f}M (encoder: {encoder_count / 1e6:.2f}M, "
         f"mask head: {mask_count / 1e6:.2f}M)"
     )
