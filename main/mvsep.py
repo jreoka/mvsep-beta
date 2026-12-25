@@ -2363,19 +2363,36 @@ def split_decay_parameters(
 
 def build_optimizer(
     model: nn.Module,
+    lr: float,
     weight_decay: float,
-    slice_p: int,
 ) -> torch.optim.Optimizer:
-    from prodigyopt import Prodigy
-
     param_groups = split_decay_parameters(model, weight_decay)
-    return Prodigy(
+    return torch.optim.AdamW(
         param_groups,
-        lr=1.0,
+        lr=lr,
         betas=(0.9, 0.98),
+        eps=1e-8,
         weight_decay=weight_decay,
-        slice_p=slice_p,
     )
+
+
+def compute_scheduled_lr(
+    step: int,
+    warmup_start_step: int,
+    max_steps: int,
+    base_lr: float,
+    min_lr: float,
+    warmup_steps: int,
+) -> float:
+    elapsed = max(0, step - warmup_start_step)
+    if warmup_steps > 0 and elapsed < warmup_steps:
+        return base_lr * float(elapsed + 1) / float(warmup_steps)
+    decay_start = warmup_start_step + warmup_steps
+    if max_steps > 0 and max_steps > decay_start:
+        progress = min(1.0, max(0.0, float(step - decay_start) / float(max_steps - decay_start)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr + (base_lr - min_lr) * cosine
+    return base_lr
 
 
 def peek_checkpoint_step(checkpoint_path: str | None) -> int:
@@ -3007,7 +3024,7 @@ def train(
                 raise RuntimeError("Continuation checkpoint has no optimizer state.")
             optimizer.load_state_dict(checkpoint_data["optimizer_state_dict"])
             for group in optimizer.param_groups:
-                group["lr"] = 1.0
+                group["lr"] = args.lr
             if len(optimizer.param_groups) >= 2:
                 optimizer.param_groups[0]["weight_decay"] = args.weight_decay
                 optimizer.param_groups[1]["weight_decay"] = 0.0
@@ -3039,7 +3056,8 @@ def train(
         optimizer_status = "Fresh" if args.reset_optimizer else "Resuming"
         print(
             f"{optimizer_status} {optimizer.__class__.__name__} at step {step} "
-            f"(lr=1.0, weight_decay={args.weight_decay:.2e}, grad_accum={args.grad_accumulation})."
+            f"(lr={args.lr:.2e}, min_lr={args.min_lr:.2e}, warmup={args.warmup_steps}, "
+            f"weight_decay={args.weight_decay:.2e}, grad_accum={args.grad_accumulation})."
         )
 
     if args.compile:
@@ -3049,6 +3067,7 @@ def train(
             "Conformer-RoPE axial blocks (FlashAttention + SwiGLU, zero FFT graph breaks)."
         )
 
+    warmup_start_step = step if (checkpoint_path is None or args.reset_optimizer) else 0
     stft_window = torch.hann_window(model.config.win_length, device=device)
     optimizer.zero_grad(set_to_none=True)
     progress = tqdm(
@@ -3137,6 +3156,17 @@ def train(
             scaler.update()
             continue
 
+        current_lr = compute_scheduled_lr(
+            step=step,
+            warmup_start_step=warmup_start_step,
+            max_steps=args.max_steps,
+            base_lr=args.lr,
+            min_lr=args.min_lr,
+            warmup_steps=args.warmup_steps,
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = current_lr
+
         scaler.step(optimizer)
         scaler.update()
         optimizer.zero_grad(set_to_none=True)
@@ -3150,9 +3180,6 @@ def train(
             accumulated_loss
             if step == 1
             else 0.995 * avg_loss + 0.005 * accumulated_loss
-        )
-        current_lr = (
-            optimizer.param_groups[0].get("d", 1.0) * optimizer.param_groups[0]["lr"]
         )
         progress.set_description(
             f"Step {step} | loss {accumulated_loss:.4f} | avg {avg_loss:.4f} "
@@ -3466,8 +3493,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset_size", type=int, default=50_000)
     parser.add_argument("--remix_probability", type=float, default=0.75)
     parser.add_argument("--checkpoint_steps", type=int, default=8_000)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--min_lr", type=float, default=5e-6)
+    parser.add_argument("--warmup_steps", type=int, default=500)
     parser.add_argument("--weight_decay", type=float, default=1e-2)
-    parser.add_argument("--slice_p", type=int, default=1)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--ema_decay", type=float, default=0.9996)
     parser.add_argument(
@@ -3517,10 +3546,14 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
         raise ValueError("--ffn_mult must be positive.")
     if args.grad_clip <= 0.0:
         raise ValueError("--grad_clip must be positive.")
+    if args.lr <= 0.0:
+        raise ValueError("--lr must be positive.")
+    if not 0.0 <= args.min_lr <= args.lr:
+        raise ValueError("--min_lr must be in [0, --lr].")
+    if args.warmup_steps < 0:
+        raise ValueError("--warmup_steps cannot be negative.")
     if args.weight_decay < 0.0:
         raise ValueError("--weight_decay cannot be negative.")
-    if args.slice_p <= 0:
-        raise ValueError("--slice_p must be positive.")
     if not 0.0 <= args.remix_probability <= 1.0:
         raise ValueError("--remix_probability must be in [0, 1].")
     if not 0.0 <= args.ema_decay < 1.0:
@@ -3650,8 +3683,8 @@ def main() -> None:
         )
         optimizer = build_optimizer(
             model,
+            lr=args.lr,
             weight_decay=args.weight_decay,
-            slice_p=args.slice_p,
         )
         loss_module = SeparationLoss(
             config,
