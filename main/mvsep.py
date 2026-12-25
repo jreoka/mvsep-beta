@@ -2365,6 +2365,7 @@ def build_optimizer(
     model: nn.Module,
     lr: float,
     weight_decay: float,
+    fused: bool = False,
 ) -> torch.optim.Optimizer:
     param_groups = split_decay_parameters(model, weight_decay)
     return torch.optim.AdamW(
@@ -2373,6 +2374,7 @@ def build_optimizer(
         betas=(0.9, 0.98),
         eps=1e-8,
         weight_decay=weight_decay,
+        fused=fused,
     )
 
 
@@ -3023,8 +3025,15 @@ def train(
             if "optimizer_state_dict" not in checkpoint_data:
                 raise RuntimeError("Continuation checkpoint has no optimizer state.")
             optimizer.load_state_dict(checkpoint_data["optimizer_state_dict"])
+            use_fused = device.type == "cuda"
             for group in optimizer.param_groups:
                 group["lr"] = args.lr
+                if "fused" in group:
+                    group["fused"] = use_fused
+            if use_fused:
+                for st in optimizer.state.values():
+                    if "step" in st and torch.is_tensor(st["step"]):
+                        st["step"] = st["step"].to(device=device)
             if len(optimizer.param_groups) >= 2:
                 optimizer.param_groups[0]["weight_decay"] = args.weight_decay
                 optimizer.param_groups[1]["weight_decay"] = 0.0
@@ -3681,10 +3690,12 @@ def main() -> None:
             generator=generator,
             drop_last=True,
         )
+        model.to(device)
         optimizer = build_optimizer(
             model,
             lr=args.lr,
             weight_decay=args.weight_decay,
+            fused=(device.type == "cuda"),
         )
         loss_module = SeparationLoss(
             config,
