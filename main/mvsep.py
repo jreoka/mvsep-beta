@@ -209,15 +209,15 @@ def build_bs_bands(
 
     if n_fft == 4096 and num_bands == 124:
         # 2049 bins total across 124 psychoacoustic bands (7 exact-width groups,
-        # max band width 128, zero power-of-two bucket padding waste).
+        # max band width 57 -> max feature_width 228 <= dim=256, zero bottleneck).
         widths = (
             [2] * 48
             + [4] * 24
-            + [12] * 16
-            + [24] * 16
+            + [12] * 14
+            + [24] * 10
             + [48] * 15
-            + [49]
-            + [128] * 4
+            + [56] * 12
+            + [57]
         )
     else:
         positions = torch.linspace(0.0, 1.0, num_bands + 1)
@@ -632,9 +632,9 @@ class BandInputGroup(nn.Module):
         side_pow = (0.25 * inv_bins) * (
             (left_r - right_r).square() + (left_i - right_i).square()
         ).sum(dim=-1)
-        ms_log_ratio = (0.5 * torch.log((mid_pow + 1e-7) / (side_pow + 1e-7))).clamp(
-            -8.0, 8.0
-        )
+        ms_log_ratio = (
+            0.5 * torch.log((mid_pow + 1e-7) / (side_pow + 1e-7))
+        ).clamp(-8.0, 8.0) / 8.0
 
         left_pow = (left_r.square() + left_i.square()).sum(dim=-1)
         right_pow = (right_r.square() + right_i.square()).sum(dim=-1)
@@ -660,7 +660,7 @@ class BandInputGroup(nn.Module):
 
 
 class BandSplit(nn.Module):
-    SPATIAL_ENERGY_DIM = 5
+    SPATIAL_ENERGY_DIM = 7
     LOCAL_ANCHOR_FRAMES = 173  # ~2.0s @ hop=512, sr=44.1kHz (sliding-window consistent)
 
     def __init__(self, config: ModelConfig, bands: Sequence[tuple[int, int]]):
@@ -764,14 +764,18 @@ class BandSplit(nn.Module):
             band_power * feature_counts[None, None]
         ).sum(dim=2, keepdim=True) / feature_counts.sum()
         frame_log_rms = 0.5 * torch.log(frame_power + 1e-7)
-        spectral_relative = (log_rms - frame_log_rms).clamp(-10.0, 10.0)
+        spectral_relative = (log_rms - frame_log_rms).clamp(-10.0, 10.0) / 10.0
         local_anchor = self._local_temporal_anchor(frame_log_rms)
-        temporal_relative = (frame_log_rms - local_anchor).clamp(-10.0, 10.0)
+        temporal_relative = (frame_log_rms - local_anchor).clamp(-10.0, 10.0) / 10.0
+        abs_band_log_rms = (log_rms / 10.0).clamp(-1.0, 1.0)
+        abs_frame_log_rms = (frame_log_rms.expand_as(log_rms) / 10.0).clamp(-1.0, 1.0)
 
         cue_features = torch.cat(
             (
                 spectral_relative.unsqueeze(-1),
                 temporal_relative.expand_as(log_rms).unsqueeze(-1),
+                abs_band_log_rms.unsqueeze(-1),
+                abs_frame_log_rms.unsqueeze(-1),
                 spatial_all,
             ),
             dim=-1,
