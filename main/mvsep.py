@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import gc
+import glob
+import json
 import math
 import os
 import random
 import re
 import signal
+import threading
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -26,7 +31,28 @@ STEMS = ("vocals", "other")
 AUDIO_EXTENSIONS = (".wav", ".flac")
 VALIDATION_METRIC = "mean_full_track_sdr_v1"
 CHECKPOINT_FORMAT_VERSION = 1
-RUNTIME_CONFIG_FIELDS = frozenset({"use_checkpoint", "dropout", "drop_path"})
+RUNTIME_CONFIG_FIELDS = frozenset(
+    {
+        "use_checkpoint",
+        "dropout",
+        "drop_path",
+        "pupum2d_checkpoint",
+        "pupum2d_branch",
+        "pupum2d_weights_dtype",
+        "pupum2d_device",
+    }
+)
+PUPUM2D_STRUCT_FIELDS = frozenset(
+    {
+        "pupum2d_pool_channels",
+        "pupum2d_adapter_hidden",
+        "pupum2d_adapter_kernel",
+        "pupum2d_num_states",
+        "pupum2d_cond_dim",
+    }
+)
+PUPUM2D_MEL_MEAN = -4.089994845986366
+PUPUM2D_MEL_STD = 2.0242277159094813
 
 
 @dataclass
@@ -47,6 +73,19 @@ class ModelConfig:
     use_checkpoint: bool = True
     time_branch_width: int = 128
     architecture: str = "bs124_conformer_rope_mask_v1"
+    pupum2d_checkpoint: str | None = None
+    pupum2d_branch: str = "student"
+    pupum2d_weights_dtype: str = "bf16"
+    pupum2d_device: str | None = None
+    pupum2d_pool_channels: int = 128
+    pupum2d_adapter_hidden: int = 256
+    pupum2d_adapter_kernel: int = 3
+    pupum2d_num_states: int = 0
+    pupum2d_cond_dim: int = 0
+
+    @property
+    def use_pupum2d(self) -> bool:
+        return self.pupum2d_num_states > 0 and self.pupum2d_cond_dim > 0
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
@@ -84,6 +123,22 @@ class ModelConfig:
             raise ValueError(f"Unsupported architecture {self.architecture!r}.")
         if self.time_branch_width <= 0:
             raise ValueError("time_branch_width must be positive.")
+        if self.pupum2d_branch not in ("student", "teacher"):
+            raise ValueError(
+                f"pupum2d_branch must be 'student' or 'teacher', got {self.pupum2d_branch!r}."
+            )
+        if self.pupum2d_weights_dtype not in ("bf16", "fp16", "fp32"):
+            raise ValueError(
+                f"pupum2d_weights_dtype must be bf16/fp16/fp32, got {self.pupum2d_weights_dtype!r}."
+            )
+        if self.pupum2d_pool_channels <= 0:
+            raise ValueError("pupum2d_pool_channels must be positive.")
+        if self.pupum2d_adapter_hidden <= 0:
+            raise ValueError("pupum2d_adapter_hidden must be positive.")
+        if self.pupum2d_adapter_kernel <= 0 or self.pupum2d_adapter_kernel % 2 == 0:
+            raise ValueError("pupum2d_adapter_kernel must be a positive odd integer.")
+        if self.pupum2d_num_states < 0 or self.pupum2d_cond_dim < 0:
+            raise ValueError("pupum2d_num_states and pupum2d_cond_dim must be non-negative.")
 
 
 @dataclass
@@ -137,13 +192,22 @@ def clean_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Ten
 def model_configs_compatible(
     saved_config: dict | None,
     current_config: ModelConfig,
+    allow_add_pupum2d: bool = False,
 ) -> bool:
     if not isinstance(saved_config, dict):
         return False
+    saved_has_pupum2d = int(saved_config.get("pupum2d_num_states") or 0) > 0
     current = asdict(current_config)
     for key, current_value in current.items():
         if key in RUNTIME_CONFIG_FIELDS:
             continue
+        if key in PUPUM2D_STRUCT_FIELDS:
+            if not saved_has_pupum2d:
+                if not current_config.use_pupum2d:
+                    continue
+                if allow_add_pupum2d:
+                    continue
+                return False
         if saved_config.get(key) != current_value:
             return False
     return True
@@ -524,12 +588,20 @@ class DualPathEncoder(nn.Module):
         mask = (torch.rand(batch, 1, 1, 1, device=device) < keep_prob).to(dtype)
         return mask / keep_prob
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond_states: torch.Tensor | None = None,
+        cond_adapters: nn.ModuleList | None = None,
+    ) -> torch.Tensor:
         batch, frames, bands, dim = x.shape
         should_checkpoint = (
             self.use_checkpoint and torch.is_grad_enabled() and x.requires_grad
         )
         stem_skip = self.skip_proj(x)
+        if cond_states is not None and cond_adapters is not None:
+            cond_0 = cond_adapters[0](cond_states).to(dtype=x.dtype)
+            x = x + cond_0.unsqueeze(2)
         total_blocks = max(1, 2 * self.depth - 1)
         unet_skips: list[torch.Tensor] = []
         pop_start = self.depth - self.num_unet_skips
@@ -557,6 +629,10 @@ class DualPathEncoder(nn.Module):
             freq_out = self._run_module(freq_layer, freq_in, should_checkpoint)
             freq_out = freq_out.reshape(batch, frames, bands, dim)
             x = freq_out if keep_f is None else x + (freq_out - x) * keep_f
+
+            if cond_states is not None and cond_adapters is not None:
+                cond_l = cond_adapters[layer_idx + 1](cond_states).to(dtype=x.dtype)
+                x = x + cond_l.unsqueeze(2)
 
             if layer_idx < self.num_unet_skips:
                 unet_skips.append(x)
@@ -1021,6 +1097,471 @@ class TimeBranch(nn.Module):
         return tokens * self.gate
 
 
+_PUPUM2D_CACHE: dict[tuple, nn.Module] = {}
+_PUPUM2D_CACHE_LOCK = threading.Lock()
+
+
+def _load_loose_json(path: str) -> dict:
+    """args.json in PupuM2D releases may have trailing commas; strip them before parsing."""
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read()
+    text = re.sub(r",(\s*[\]}])", r"\1", text)
+    return json.loads(text)
+
+
+def _pupum2d_dtype_from_name(name: str) -> torch.dtype:
+    if name == "bf16":
+        return torch.bfloat16
+    if name == "fp16":
+        return torch.float16
+    return torch.float32
+
+
+def _resolve_pupum2d_hf_if_needed(path: str) -> str:
+    """If path is not local and looks like a Hugging Face repo/subfolder, download it."""
+    if os.path.exists(path):
+        return path
+    cleaned = path.removeprefix("hf://").strip("/")
+    parts = cleaned.split("/")
+    if len(parts) < 2:
+        raise FileNotFoundError(
+            f"PupuM2D checkpoint path not found locally and not a valid Hugging Face "
+            f"repo/subfolder reference: {path!r}"
+        )
+    repo_id = "/".join(parts[:2])
+    subfolder = "/".join(parts[2:])
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError as error:
+        raise RuntimeError(
+            "Downloading PupuM2D checkpoints from Hugging Face requires "
+            "`huggingface_hub` (`pip install huggingface_hub`). "
+            "Alternatively, download the folder locally and pass its path."
+        ) from error
+    if subfolder:
+        allow_patterns = [
+            f"{subfolder}/args.json",
+            f"{subfolder}/**/model.safetensors",
+            f"{subfolder}/model.safetensors",
+        ]
+    else:
+        allow_patterns = ["**/args.json", "**/model.safetensors", "args.json", "model.safetensors"]
+    print(f"Resolving PupuM2D checkpoint from Hugging Face: {repo_id} (subfolder={subfolder or 'root'})")
+    local_root = snapshot_download(repo_id=repo_id, allow_patterns=allow_patterns)
+    candidate = os.path.join(local_root, subfolder) if subfolder else local_root
+    if not os.path.exists(candidate):
+        raise FileNotFoundError(
+            f"Downloaded {repo_id}, but subfolder {subfolder!r} was not found under {local_root}."
+        )
+    return candidate
+
+
+def _find_pupum2d_checkpoint(path: str | None) -> tuple[str | None, str | None]:
+    if not path:
+        return None, None
+    resolved = _resolve_pupum2d_hf_if_needed(path)
+    if os.path.isfile(resolved):
+        ckpt = resolved
+        root = os.path.dirname(resolved)
+        while (
+            root
+            and not os.path.isfile(os.path.join(root, "args.json"))
+            and os.path.dirname(root) != root
+        ):
+            root = os.path.dirname(root)
+    else:
+        root = resolved
+        found = sorted(
+            glob.glob(os.path.join(resolved, "**", "model.safetensors"), recursive=True)
+        )
+        if not found:
+            raise FileNotFoundError(
+                f"No model.safetensors found under PupuM2D path {resolved!r}."
+            )
+        ckpt = found[-1]
+    args_path = os.path.join(root, "args.json")
+    return ckpt, (args_path if os.path.isfile(args_path) else None)
+
+
+def _resolve_pupum2d_cfgs(
+    checkpoint: str | None,
+) -> tuple[str | None, dict, dict]:
+    ckpt, args_path = _find_pupum2d_checkpoint(checkpoint)
+    model_cfg = {
+        "embed_dim": 1280,
+        "depth": 32,
+        "num_heads": 16,
+        "mlp_ratio": 4.0,
+        "patch_size": [4, 16],
+        "use_swiglu": True,
+    }
+    preprocess_cfg = {
+        "sample_rate": 24000,
+        "hop_size": 240,
+        "n_fft": 1024,
+        "win_size": 1024,
+        "n_mels": 128,
+        "fmin": 0,
+        "fmax": 12000,
+        "normalize": True,
+        "flip_ft": True,
+    }
+    if args_path:
+        raw_args = _load_loose_json(args_path)
+        for key in list(model_cfg):
+            if key in raw_args.get("model", {}):
+                model_cfg[key] = raw_args["model"][key]
+        preprocess_cfg.update(raw_args.get("preprocess", {}))
+    return ckpt, model_cfg, preprocess_cfg
+
+
+def resolve_pupum2d_dims(
+    checkpoint: str,
+    pool_channels: int = 128,
+) -> tuple[int, int, int]:
+    """Return (num_states, cond_dim, effective_pool_channels) without loading weights."""
+    _, model_cfg, preprocess_cfg = _resolve_pupum2d_cfgs(checkpoint)
+    embed_dim = int(model_cfg["embed_dim"])
+    effective_pool = (
+        pool_channels
+        if embed_dim % pool_channels == 0
+        else math.gcd(embed_dim, pool_channels)
+    )
+    if effective_pool != pool_channels:
+        print(
+            f"Note: PupuM2D embed_dim={embed_dim} is not divisible by "
+            f"pool_channels={pool_channels}; using effective pool_channels={effective_pool}."
+        )
+    num_states = int(model_cfg["depth"]) + 1
+    num_freq_patches = int(preprocess_cfg["n_mels"]) // int(model_cfg["patch_size"][1])
+    cond_dim = num_freq_patches * effective_pool
+    return num_states, cond_dim, effective_pool
+
+
+class _PupuM2DPatchEmbed(nn.Module):
+    """Matches PupuM2D PatchEmbedRoPE parameter names (proj, norm_layer); time-major tokens."""
+
+    def __init__(self, patch_size: Sequence[int], embed_dim: int):
+        super().__init__()
+        self.patch_size = tuple(patch_size)
+        self.proj = nn.Conv2d(
+            1, embed_dim, kernel_size=self.patch_size, stride=self.patch_size
+        )
+        self.norm_layer = nn.LayerNorm(embed_dim)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+        x = self.proj(x)
+        batch, dim, tp, fp = x.shape
+        x = x.permute(0, 2, 3, 1).reshape(batch, tp * fp, dim)
+        return self.norm_layer(x), (tp, fp)
+
+
+class _PupuM2DEncoder(nn.Module):
+    def __init__(
+        self,
+        embed_dim: int,
+        depth: int,
+        num_heads: int,
+        mlp_ratio: float,
+        use_swiglu: bool,
+        qk_norm: bool,
+    ):
+        super().__init__()
+        try:
+            from timm.models.eva import EvaBlock
+        except ImportError as error:
+            raise RuntimeError(
+                "PupuM2D conditioning requires `timm>=1.0` (`pip install 'timm>=1.0'`)."
+            ) from error
+        self.blocks = nn.ModuleList(
+            EvaBlock(
+                dim=embed_dim,
+                num_heads=num_heads,
+                mlp_ratio=mlp_ratio,
+                qkv_bias=True,
+                norm_layer=nn.LayerNorm,
+                attn_type="rope",
+                num_prefix_tokens=0,
+                drop_path=0.0,
+                swiglu_mlp=use_swiglu,
+                init_values=None,
+                qk_norm=qk_norm,
+            )
+            for _ in range(depth)
+        )
+        self.norm = nn.LayerNorm(embed_dim)
+
+
+class PupuM2DFeatureExtractor(nn.Module):
+    """Frozen PupuM2D multi-layer spectrogram encoder (kept outside separator state_dict)."""
+
+    def __init__(self, model_cfg: dict, preprocess_cfg: dict, qk_norm: bool = False):
+        super().__init__()
+        try:
+            from timm.layers import create_rope_embed
+        except ImportError as error:
+            raise RuntimeError(
+                "PupuM2D conditioning requires `timm>=1.0` (`pip install 'timm>=1.0'`)."
+            ) from error
+        try:
+            import librosa
+        except ImportError as error:
+            raise RuntimeError(
+                "PupuM2D mel preprocessing requires `librosa` (`pip install librosa`)."
+            ) from error
+
+        self.embed_dim = int(model_cfg["embed_dim"])
+        self.depth = int(model_cfg["depth"])
+        self.patch_size = tuple(int(v) for v in model_cfg["patch_size"])
+        self.patch_embed = _PupuM2DPatchEmbed(self.patch_size, self.embed_dim)
+        self.rope_encoder = create_rope_embed(
+            rope_type="cat",
+            dim=self.embed_dim,
+            num_heads=int(model_cfg["num_heads"]),
+            feat_shape=None,
+        )
+        self.student = _PupuM2DEncoder(
+            embed_dim=self.embed_dim,
+            depth=self.depth,
+            num_heads=int(model_cfg["num_heads"]),
+            mlp_ratio=float(model_cfg.get("mlp_ratio", 4.0)),
+            use_swiglu=bool(model_cfg.get("use_swiglu", True)),
+            qk_norm=qk_norm,
+        )
+        self.sample_rate = int(preprocess_cfg["sample_rate"])
+        self.hop = int(preprocess_cfg["hop_size"])
+        self.n_fft = int(preprocess_cfg["n_fft"])
+        self.win = int(preprocess_cfg["win_size"])
+        self.n_mels = int(preprocess_cfg["n_mels"])
+        self.normalize = bool(preprocess_cfg.get("normalize", True))
+        if not bool(preprocess_cfg.get("flip_ft", True)):
+            raise ValueError("Only flip_ft=True (time-major input) PupuM2D configs are supported.")
+
+        mel = librosa.filters.mel(
+            sr=self.sample_rate,
+            n_fft=self.n_fft,
+            n_mels=self.n_mels,
+            fmin=preprocess_cfg.get("fmin", 0),
+            fmax=preprocess_cfg.get("fmax", self.sample_rate // 2),
+        )
+        self.register_buffer("mel_basis", torch.from_numpy(mel).float(), persistent=False)
+        self.register_buffer("window", torch.hann_window(self.win), persistent=False)
+        self._resamplers: dict[tuple[int, torch.device], torchaudio.transforms.Resample] = {}
+
+    @property
+    def frame_rate(self) -> float:
+        return self.sample_rate / (self.hop * self.patch_size[0])
+
+    def _resample(self, x: torch.Tensor, sr_in: int) -> torch.Tensor:
+        if sr_in == self.sample_rate:
+            return x
+        key = (sr_in, x.device)
+        if key not in self._resamplers:
+            self._resamplers[key] = torchaudio.transforms.Resample(
+                sr_in, self.sample_rate
+            ).to(x.device)
+        return self._resamplers[key](x)
+
+    def log_mel(self, y: torch.Tensor) -> torch.Tensor:
+        """Exact match to PupuM2D extract_mel_features (center=False, reflect pad)."""
+        pad = (self.n_fft - self.hop) // 2
+        y = F.pad(y.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)
+        spec = torch.stft(
+            y,
+            self.n_fft,
+            hop_length=self.hop,
+            win_length=self.win,
+            window=self.window,
+            center=False,
+            normalized=False,
+            onesided=True,
+            return_complex=True,
+        )
+        spec = torch.sqrt(torch.view_as_real(spec).pow(2).sum(-1) + 1e-9)
+        spec = torch.matmul(self.mel_basis, spec)
+        spec = torch.log(torch.clamp(spec, min=1e-5))
+        if self.normalize:
+            spec = (spec - PUPUM2D_MEL_MEAN) / (PUPUM2D_MEL_STD + 1e-8)
+        return spec.transpose(-2, -1).unsqueeze(1)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        audio: torch.Tensor,
+        sr_in: int,
+        pool_channels: int = 128,
+        autocast_dtype: torch.dtype | None = torch.bfloat16,
+    ) -> tuple[torch.Tensor, float]:
+        if audio.ndim == 3:
+            audio = audio.float().mean(1)
+        audio = self._resample(audio.float(), sr_in)
+        mult = self.hop * self.patch_size[0]
+        length = audio.shape[-1]
+        if length % mult:
+            audio = F.pad(audio, (0, mult - length % mult))
+        mel = self.log_mel(audio)
+
+        batch = mel.shape[0]
+        with torch.autocast(
+            device_type=mel.device.type,
+            dtype=autocast_dtype,
+            enabled=autocast_dtype is not None and mel.device.type == "cuda",
+        ):
+            x, (tp, fp) = self.patch_embed(mel)
+            rope = self.rope_encoder.get_embed((tp, fp)).to(x.device)[None, None]
+            states = [x]
+            for blk in self.student.blocks:
+                x = blk(x, rope=rope)
+                states.append(x)
+
+        eff_pool = (
+            pool_channels
+            if self.embed_dim % pool_channels == 0
+            else math.gcd(self.embed_dim, pool_channels)
+        )
+        group = self.embed_dim // eff_pool
+        pooled: list[torch.Tensor] = []
+        for h in states:
+            h = h.float().view(batch, tp, fp, eff_pool, group).mean(-1)
+            h = h.reshape(batch, tp, fp * eff_pool)
+            pooled.append(F.layer_norm(h, (h.shape[-1],)))
+        t0 = (self.patch_size[0] / 2.0) * self.hop / self.sample_rate
+        return torch.stack(pooled, dim=1), t0
+
+
+def align_pupum2d_to_frames(
+    feats: torch.Tensor,
+    t0: float,
+    frame_rate_in: float,
+    n_frames: int,
+    frame_rate_out: float,
+    t_out0: float = 0.0,
+) -> torch.Tensor:
+    """Linearly interpolate (B, L, T_in, C) -> (B, L, n_frames, C) using true frame centers."""
+    t_in = feats.shape[2]
+    t_out = (
+        torch.arange(n_frames, device=feats.device, dtype=torch.float32) / frame_rate_out
+        + t_out0
+    )
+    pos = ((t_out - t0) * frame_rate_in).clamp(0.0, float(t_in - 1))
+    i0 = pos.floor().long()
+    i1 = (i0 + 1).clamp(max=t_in - 1)
+    w = (pos - i0.float()).view(1, 1, -1, 1)
+    return feats[:, :, i0] * (1.0 - w) + feats[:, :, i1] * w
+
+
+def _build_pupum2d_extractor(
+    checkpoint: str,
+    branch: str = "student",
+) -> PupuM2DFeatureExtractor:
+    ckpt, model_cfg, preprocess_cfg = _resolve_pupum2d_cfgs(checkpoint)
+    if ckpt is None:
+        raise FileNotFoundError(f"Could not resolve PupuM2D checkpoint: {checkpoint!r}")
+    try:
+        from safetensors.torch import load_file
+    except ImportError as error:
+        raise RuntimeError(
+            "Loading PupuM2D `.safetensors` weights requires `safetensors` "
+            "(`pip install safetensors`)."
+        ) from error
+
+    raw = load_file(ckpt)
+    raw = {re.sub(r"^(module\.|_orig_mod\.)+", "", k): v for k, v in raw.items()}
+    state: dict[str, torch.Tensor] = {}
+    for k, v in raw.items():
+        if k.startswith("patch_embed."):
+            state[k] = v
+        elif k.startswith(branch + "."):
+            state["student." + k[len(branch) + 1 :]] = v
+    if not state:
+        available_prefixes = sorted({k.split(".", 1)[0] for k in raw})
+        raise RuntimeError(
+            f"No keys found for PupuM2D branch {branch!r} in {ckpt}. "
+            f"Available prefixes: {available_prefixes}."
+        )
+    # Released PupuM2D configs say qk_norm=true while checkpoints omit q_norm/k_norm weights.
+    qk_norm = any(".attn.q_norm." in k for k in state)
+    del raw
+
+    extractor = PupuM2DFeatureExtractor(model_cfg, preprocess_cfg, qk_norm=qk_norm)
+    missing, unexpected = extractor.load_state_dict(state, strict=False)
+    missing = [k for k in missing if k not in ("mel_basis", "window")]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"PupuM2D load mismatch ({ckpt}): missing={missing[:5]}, unexpected={unexpected[:5]}"
+        )
+    extractor.eval().requires_grad_(False)
+    print(
+        f"Loaded frozen PupuM2D ({branch}, qk_norm={qk_norm}, "
+        f"depth={extractor.depth}, dim={extractor.embed_dim}) from {ckpt}."
+    )
+    return extractor
+
+
+def get_pupum2d_extractor(
+    checkpoint: str,
+    device: torch.device | str,
+    branch: str = "student",
+    weights_dtype: str = "bf16",
+) -> PupuM2DFeatureExtractor:
+    """Shared frozen PupuM2D extractor per (checkpoint, branch, dtype, device)."""
+    dtype = _pupum2d_dtype_from_name(weights_dtype)
+    target_device = torch.device(device)
+    if target_device.type != "cuda" and dtype == torch.float16:
+        dtype = torch.float32
+    key_base = (checkpoint, branch, str(dtype))
+    key = key_base + (str(target_device),)
+    with _PUPUM2D_CACHE_LOCK:
+        if key not in _PUPUM2D_CACHE:
+            cpu_key = key_base + ("cpu-master",)
+            if cpu_key not in _PUPUM2D_CACHE:
+                _PUPUM2D_CACHE[cpu_key] = _build_pupum2d_extractor(checkpoint, branch)
+            master = _PUPUM2D_CACHE[cpu_key]
+            if target_device.type == "cpu":
+                _PUPUM2D_CACHE[key] = master
+            else:
+                enc = copy.deepcopy(master).to(device=target_device, dtype=dtype)
+                # Keep STFT / mel front end in fp32 even when encoder weights are bf16/fp16.
+                enc.mel_basis = enc.mel_basis.float()
+                enc.window = enc.window.float()
+                _PUPUM2D_CACHE[key] = enc
+        return _PUPUM2D_CACHE[key]
+
+
+class PupuM2DCondAdapter(nn.Module):
+    """Zero-initialized gated adapter (Stem Fission / Flamingo style):
+    per-channel softmax over PupuM2D states -> Linear -> depthwise temporal Conv1d
+    -> SiLU -> Linear -> tanh(zero_gate).
+    """
+
+    def __init__(
+        self,
+        num_states: int,
+        cond_dim: int,
+        out_dim: int,
+        hidden: int = 256,
+        kernel: int = 3,
+    ):
+        super().__init__()
+        self.num_states = num_states
+        self.cond_dim = cond_dim
+        self.layer_logits = nn.Parameter(torch.zeros(num_states, cond_dim))
+        self.proj_in = nn.Linear(cond_dim, hidden)
+        self.dwconv = nn.Conv1d(
+            hidden, hidden, kernel_size=kernel, padding=kernel // 2, groups=hidden
+        )
+        self.proj_out = nn.Linear(hidden, out_dim)
+        self.gate = nn.Parameter(torch.zeros(out_dim))
+
+    def forward(self, states: torch.Tensor) -> torch.Tensor:
+        weights = self.layer_logits.softmax(dim=0).to(dtype=states.dtype)
+        h = torch.einsum("bltc,lc->btc", states, weights)
+        h = self.proj_in(h)
+        h = self.dwconv(h.transpose(1, 2)).transpose(1, 2)
+        h = self.proj_out(F.silu(h))
+        return h * torch.tanh(self.gate).to(dtype=h.dtype)
+
+
 class ResonantConvGateSeparator(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
@@ -1033,6 +1574,66 @@ class ResonantConvGateSeparator(nn.Module):
         )
         self.encoder = DualPathEncoder(config)
         self.mask_head = MaskHead(config, self.bands)
+        if config.use_pupum2d:
+            self.pupum2d_adapters = nn.ModuleList(
+                PupuM2DCondAdapter(
+                    num_states=config.pupum2d_num_states,
+                    cond_dim=config.pupum2d_cond_dim,
+                    out_dim=config.dim,
+                    hidden=config.pupum2d_adapter_hidden,
+                    kernel=config.pupum2d_adapter_kernel,
+                )
+                for _ in range(config.depth + 1)
+            )
+        else:
+            self.pupum2d_adapters = None
+
+    @torch.compiler.disable
+    def _extract_pupum2d_states(
+        self,
+        mixture_audio: torch.Tensor,
+        n_frames: int,
+        target_dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        if not self.config.use_pupum2d or self.pupum2d_adapters is None:
+            return None
+        if not self.config.pupum2d_checkpoint:
+            raise RuntimeError(
+                "Model expects PupuM2D conditioning, but pupum2d_checkpoint is not set. "
+                "Pass --pupum2d_checkpoint."
+            )
+        enc_device = (
+            torch.device(self.config.pupum2d_device)
+            if self.config.pupum2d_device
+            else mixture_audio.device
+        )
+        extractor = get_pupum2d_extractor(
+            checkpoint=self.config.pupum2d_checkpoint,
+            device=enc_device,
+            branch=self.config.pupum2d_branch,
+            weights_dtype=self.config.pupum2d_weights_dtype,
+        )
+        autocast_dtype = (
+            _pupum2d_dtype_from_name(self.config.pupum2d_weights_dtype)
+            if enc_device.type == "cuda"
+            else None
+        )
+        with torch.no_grad():
+            states, t0 = extractor(
+                mixture_audio.to(enc_device, non_blocking=True),
+                sr_in=self.config.sample_rate,
+                pool_channels=self.config.pupum2d_pool_channels,
+                autocast_dtype=autocast_dtype,
+            )
+            aligned = align_pupum2d_to_frames(
+                states,
+                t0=t0,
+                frame_rate_in=extractor.frame_rate,
+                n_frames=n_frames,
+                frame_rate_out=self.config.sample_rate / self.config.hop_length,
+                t_out0=0.0,
+            )
+        return aligned.to(device=mixture_audio.device, dtype=target_dtype, non_blocking=True)
 
     def forward_masks_real(
         self,
@@ -1043,7 +1644,14 @@ class ResonantConvGateSeparator(nn.Module):
         time_tokens = self.time_branch(mixture_audio, tokens.shape[1])
         gate = self.time_band_gate.to(dtype=tokens.dtype, device=tokens.device)
         tokens = tokens + time_tokens.to(dtype=tokens.dtype).unsqueeze(2) * gate
-        tokens = self.encoder(tokens)
+        cond_states = self._extract_pupum2d_states(
+            mixture_audio, tokens.shape[1], tokens.dtype
+        )
+        tokens = self.encoder(
+            tokens,
+            cond_states=cond_states,
+            cond_adapters=self.pupum2d_adapters,
+        )
         return self.mask_head.forward_real(tokens)
 
     def forward(
@@ -2338,7 +2946,7 @@ class _EMAStateView(nn.Module):
         return None
 
 
-NO_DECAY_KEYWORDS = ("bias", "norm", "gamma", "gate")
+NO_DECAY_KEYWORDS = ("bias", "norm", "gamma", "gate", "layer_logits")
 
 
 def split_decay_parameters(
@@ -2430,8 +3038,9 @@ def find_latest_checkpoint(folder: str = "ckpts") -> str | None:
 
 
 def find_latest_compatible_checkpoint(
-    config: ModelConfig,
+    config: ModelConfig | None = None,
     folder: str = "ckpts",
+    allow_add_pupum2d: bool = False,
 ) -> str | None:
     paths = list(Path(folder).glob("checkpoint_step_*.pt"))
 
@@ -2448,10 +3057,16 @@ def find_latest_compatible_checkpoint(
         try:
             if (
                 checkpoint_data.get("checkpoint_format_version", 0)
-                >= CHECKPOINT_FORMAT_VERSION
-                and model_configs_compatible(checkpoint_data.get("model_config"), config)
+                < CHECKPOINT_FORMAT_VERSION
             ):
-                return str(path)
+                continue
+            if config is not None and not model_configs_compatible(
+                checkpoint_data.get("model_config"),
+                config,
+                allow_add_pupum2d=allow_add_pupum2d,
+            ):
+                continue
+            return str(path)
         finally:
             del checkpoint_data
             gc.collect()
@@ -2973,28 +3588,55 @@ def train(
     avg_loss = 0.0
     checkpoint_data: dict | None = None
 
+    upgrading_to_pupum2d = False
     if checkpoint_path:
         checkpoint_data = torch.load(
             checkpoint_path, map_location="cpu", weights_only=False
         )
         saved_config = checkpoint_data.get("model_config")
-        if not model_configs_compatible(saved_config, model.config):
+        if not model_configs_compatible(
+            saved_config,
+            model.config,
+            allow_add_pupum2d=model.config.use_pupum2d,
+        ):
             raise RuntimeError(
                 "Checkpoint architecture mismatch: saved model_config does not "
                 "match current ModelConfig."
             )
+        upgrading_to_pupum2d = (
+            model.config.use_pupum2d
+            and int((saved_config or {}).get("pupum2d_num_states") or 0) == 0
+        )
         model_state = checkpoint_data.get("model_state_dict", checkpoint_data)
         report = load_matching_state_dict(model, model_state)
-        if not report.is_exact:
+        if upgrading_to_pupum2d:
+            non_adapter_missing = [
+                k for k in report.missing if not k.startswith("pupum2d_adapters.")
+            ]
+            if report.skipped or non_adapter_missing:
+                raise RuntimeError(
+                    "Unconditioned checkpoint does not match base model when adding "
+                    f"PupuM2D: matched {report.matched}/{report.expected}, "
+                    f"{len(report.skipped)} skipped, "
+                    f"{len(non_adapter_missing)} non-adapter tensors missing "
+                    f"(e.g. {non_adapter_missing[:5]})."
+                )
+            print(
+                f"Loaded all {report.matched} base model tensors from {checkpoint_path}; "
+                f"initialized {len(report.missing)} new zero-gated PupuM2D adapter tensors."
+            )
+        elif not report.is_exact:
             raise RuntimeError(
                 "Checkpoint does not exactly match the model: "
                 f"matched {report.matched}/{report.expected} tensors, "
                 f"{len(report.skipped)} incoming tensors incompatible, "
                 f"{len(report.missing)} required tensors missing."
             )
-        print(f"Loaded all {report.matched} model tensors from {checkpoint_path}.")
+        else:
+            print(f"Loaded all {report.matched} model tensors from {checkpoint_path}.")
 
     ema = EMA(model, decay=args.ema_decay)
+    effective_reset_optimizer = args.reset_optimizer or upgrading_to_pupum2d
 
     if checkpoint_data is not None:
         if "ema_state_dict" in checkpoint_data:
@@ -3002,22 +3644,43 @@ def train(
                 checkpoint_data["ema_state_dict"],
                 updates=int(checkpoint_data.get("ema_updates", 0)),
             )
-            if not ema_report.is_exact:
+            if upgrading_to_pupum2d:
+                non_adapter_missing = [
+                    k for k in ema_report.missing if not k.startswith("pupum2d_adapters.")
+                ]
+                if ema_report.skipped or non_adapter_missing:
+                    raise RuntimeError(
+                        "EMA state mismatch when adding PupuM2D: "
+                        f"{ema_report.matched}/{ema_report.expected} tensors matched, "
+                        f"{len(ema_report.skipped)} skipped, "
+                        f"{len(non_adapter_missing)} non-adapter tensors missing."
+                    )
+                print(
+                    f"Loaded {ema_report.matched} base EMA tensors at update {ema.updates}; "
+                    f"initialized {len(ema_report.missing)} new PupuM2D adapter EMA tensors."
+                )
+            elif not ema_report.is_exact:
                 raise RuntimeError(
                     "Exact model checkpoint has an incomplete EMA state: "
                     f"{ema_report.matched}/{ema_report.expected} tensors matched."
                 )
-            print(f"Loaded complete EMA state at update {ema.updates}.")
+            else:
+                print(f"Loaded complete EMA state at update {ema.updates}.")
 
         step = int(checkpoint_data.get("step", 0))
         best_sdr = float(checkpoint_data.get("best_sdr", best_sdr))
         avg_loss = float(checkpoint_data.get("avg_loss", 0.0))
 
         expected_opt_class = optimizer.__class__.__name__
-        if args.reset_optimizer:
+        if effective_reset_optimizer:
+            reason = (
+                "adding PupuM2D adapters"
+                if upgrading_to_pupum2d and not args.reset_optimizer
+                else "--reset_optimizer"
+            )
             print(
-                f"Loaded exact weights; --reset_optimizer starts a fresh "
-                f"{expected_opt_class} while keeping EMA and step={step}."
+                f"Starting fresh {expected_opt_class} ({reason}) while keeping "
+                f"model weights, EMA, and step={step}."
             )
         else:
             saved_optimizer_class = checkpoint_data.get("optimizer_class")
@@ -3066,7 +3729,7 @@ def train(
             print(
                 f"Recovered newer best SDR {best_sdr:.4f} dB from {best_checkpoint}."
             )
-        optimizer_status = "Fresh" if args.reset_optimizer else "Resuming"
+        optimizer_status = "Fresh" if effective_reset_optimizer else "Resuming"
         print(
             f"{optimizer_status} {optimizer.__class__.__name__} at step {step} "
             f"(lr={args.lr:.2e}, min_lr={args.min_lr:.2e}, warmup={args.warmup_steps}, "
@@ -3080,7 +3743,9 @@ def train(
             "Conformer-RoPE axial blocks (FlashAttention + SwiGLU, zero FFT graph breaks)."
         )
 
-    warmup_start_step = step if (checkpoint_path is None or args.reset_optimizer) else 0
+    warmup_start_step = (
+        step if (checkpoint_path is None or effective_reset_optimizer) else 0
+    )
     stft_window = torch.hann_window(model.config.win_length, device=device)
     optimizer.zero_grad(set_to_none=True)
     progress = tqdm(
@@ -3368,6 +4033,17 @@ def train(
 
 
 def model_config_from_args(args: argparse.Namespace) -> ModelConfig:
+    pupum2d_checkpoint = args.pupum2d_checkpoint
+    pupum2d_pool_channels = args.pupum2d_pool_channels
+    pupum2d_num_states = 0
+    pupum2d_cond_dim = 0
+    if pupum2d_checkpoint:
+        resolved_ckpt, _ = _find_pupum2d_checkpoint(pupum2d_checkpoint)
+        if resolved_ckpt is not None:
+            pupum2d_checkpoint = resolved_ckpt
+        pupum2d_num_states, pupum2d_cond_dim, pupum2d_pool_channels = (
+            resolve_pupum2d_dims(pupum2d_checkpoint, args.pupum2d_pool_channels)
+        )
     return ModelConfig(
         sample_rate=args.sample_rate,
         n_fft=args.n_fft,
@@ -3383,12 +4059,22 @@ def model_config_from_args(args: argparse.Namespace) -> ModelConfig:
         dropout=args.dropout,
         drop_path=args.drop_path,
         use_checkpoint=args.ckpt,
+        pupum2d_checkpoint=pupum2d_checkpoint,
+        pupum2d_branch=args.pupum2d_branch,
+        pupum2d_weights_dtype=args.pupum2d_dtype,
+        pupum2d_device=args.pupum2d_device,
+        pupum2d_pool_channels=pupum2d_pool_channels,
+        pupum2d_adapter_hidden=args.pupum2d_adapter_hidden,
+        pupum2d_adapter_kernel=args.pupum2d_adapter_kernel,
+        pupum2d_num_states=pupum2d_num_states,
+        pupum2d_cond_dim=pupum2d_cond_dim,
     )
 
 
 def inspect_checkpoint_config(
     checkpoint_path: str,
     fallback: ModelConfig,
+    args: argparse.Namespace | None = None,
 ) -> ModelConfig:
     checkpoint_data = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     try:
@@ -3404,6 +4090,18 @@ def inspect_checkpoint_config(
         filtered = {
             key: value for key, value in config_data.items() if key in valid_fields
         }
+        if args is not None:
+            if args.pupum2d_checkpoint:
+                resolved_ckpt, _ = _find_pupum2d_checkpoint(args.pupum2d_checkpoint)
+                filtered["pupum2d_checkpoint"] = (
+                    resolved_ckpt if resolved_ckpt is not None else args.pupum2d_checkpoint
+                )
+            if args.pupum2d_branch:
+                filtered["pupum2d_branch"] = args.pupum2d_branch
+            if args.pupum2d_dtype:
+                filtered["pupum2d_weights_dtype"] = args.pupum2d_dtype
+            if args.pupum2d_device is not None:
+                filtered["pupum2d_device"] = args.pupum2d_device
         return ModelConfig(**filtered)
     finally:
         del checkpoint_data
@@ -3466,6 +4164,53 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--latest", action="store_true")
     parser.add_argument("--reset_optimizer", action="store_true")
     parser.add_argument("--fresh", action="store_true")
+
+    parser.add_argument(
+        "--pupum2d_checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Optional frozen PupuM2D conditioning checkpoint: local directory, "
+            ".safetensors file, or Hugging Face repo/subfolder "
+            "(e.g. spellbrush/PupuM2D/pupum2dV2_25hz_small)."
+        ),
+    )
+    parser.add_argument(
+        "--pupum2d_branch",
+        choices=("student", "teacher"),
+        default="student",
+        help="PupuM2D encoder branch to extract features from (default: student).",
+    )
+    parser.add_argument(
+        "--pupum2d_dtype",
+        choices=("bf16", "fp16", "fp32"),
+        default="bf16",
+        help="Precision for frozen PupuM2D weights on CUDA (default: bf16).",
+    )
+    parser.add_argument(
+        "--pupum2d_device",
+        type=str,
+        default=None,
+        help="Optional separate device for frozen PupuM2D (e.g. cuda:1).",
+    )
+    parser.add_argument(
+        "--pupum2d_pool_channels",
+        type=int,
+        default=128,
+        help="Channels per frequency patch after pooling (auto-clamped via gcd for tiny).",
+    )
+    parser.add_argument(
+        "--pupum2d_adapter_hidden",
+        type=int,
+        default=256,
+        help="Hidden width of each zero-initialized PupuM2D gated adapter.",
+    )
+    parser.add_argument(
+        "--pupum2d_adapter_kernel",
+        type=int,
+        default=3,
+        help="Depthwise temporal conv kernel size inside each PupuM2D adapter.",
+    )
 
     parser.add_argument("--sample_rate", type=int, default=44_100)
     parser.add_argument("--n_fft", type=int, default=4096)
@@ -3545,10 +4290,15 @@ def validate_runtime_args(args: argparse.Namespace) -> None:
         "dataset_size",
         "checkpoint_steps",
         "num_heads",
+        "pupum2d_pool_channels",
+        "pupum2d_adapter_hidden",
+        "pupum2d_adapter_kernel",
     )
     for field in positive_integer_fields:
         if getattr(args, field) <= 0:
             raise ValueError(f"--{field} must be positive.")
+    if args.pupum2d_adapter_kernel % 2 == 0:
+        raise ValueError("--pupum2d_adapter_kernel must be odd.")
     if args.num_workers < 0:
         raise ValueError("--num_workers cannot be negative.")
     if args.max_steps < 0:
@@ -3619,7 +4369,11 @@ def main() -> None:
     checkpoint_path = args.checkpoint_path
     if checkpoint_path is None:
         if args.train and not args.fresh:
-            checkpoint_path = find_latest_compatible_checkpoint(config, "ckpts")
+            checkpoint_path = find_latest_compatible_checkpoint(
+                config,
+                "ckpts",
+                allow_add_pupum2d=config.use_pupum2d,
+            )
             if checkpoint_path is None and find_latest_checkpoint("ckpts") is not None:
                 print(
                     f"No compatible v{CHECKPOINT_FORMAT_VERSION} auto-resume checkpoint "
@@ -3631,10 +4385,11 @@ def main() -> None:
                     "Use --fresh to start a new run instead."
                 )
         elif args.infer:
+            infer_config = config if args.pupum2d_checkpoint else None
             checkpoint_path = (
-                find_latest_compatible_checkpoint(config, "ckpts")
+                find_latest_compatible_checkpoint(infer_config, "ckpts")
                 if args.latest
-                else find_best_checkpoint("best_ckpts", config)
+                else find_best_checkpoint("best_ckpts", infer_config)
             )
 
     # Offset RNG seed by resumed step so auto-resumed runs never replay step-0 data
@@ -3643,7 +4398,7 @@ def main() -> None:
     seed_everything(effective_seed)
 
     if args.infer and checkpoint_path:
-        config = inspect_checkpoint_config(checkpoint_path, config)
+        config = inspect_checkpoint_config(checkpoint_path, config, args=args)
         args.segment_samples = int(round(args.segment_seconds * config.sample_rate))
         args.inference_overlap = int(
             round(args.inference_overlap_seconds * config.sample_rate)
@@ -3668,10 +4423,21 @@ def main() -> None:
     mask_count = sum(
         parameter.numel() for parameter in model.mask_head.parameters()
     )
+    adapter_count = (
+        sum(parameter.numel() for parameter in model.pupum2d_adapters.parameters())
+        if model.pupum2d_adapters is not None
+        else 0
+    )
+    adapter_info = (
+        f", PupuM2D adapters: {adapter_count / 1e6:.2f}M "
+        f"({config.pupum2d_num_states} states x {config.pupum2d_cond_dim} ch)"
+        if config.use_pupum2d
+        else ""
+    )
     print(
         f"124-band Conformer-RoPE parameters: "
         f"{parameter_count / 1e6:.2f}M (encoder: {encoder_count / 1e6:.2f}M, "
-        f"mask head: {mask_count / 1e6:.2f}M)"
+        f"mask head: {mask_count / 1e6:.2f}M{adapter_info})"
     )
 
     if args.train:
