@@ -194,9 +194,6 @@ def checkpoint_matches_current_architecture(path: Path, mvsep: Any) -> bool:
         except (TypeError, ValueError):
             return False
 
-        if parsed_config.hop_length % 64 != 0:
-            return False
-
         probe_model = mvsep.ResonantConvGateSeparator(parsed_config)
         expected_state = probe_model.state_dict()
         incoming_state = mvsep.clean_state_dict(state)
@@ -280,8 +277,13 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
 
     checkpoint = resolve_checkpoint(args, main_dir, mvsep)
     fallback = _default_model_config(mvsep)
-    config = mvsep.inspect_checkpoint_config(str(checkpoint), fallback)
+    config = mvsep.inspect_checkpoint_config(str(checkpoint), fallback, args=args)
     config.use_checkpoint = False
+    if config.use_pupum2d and not config.pupum2d_checkpoint:
+        raise RuntimeError(
+            "Model expects PupuM2D conditioning, but pupum2d_checkpoint is not set. "
+            "Pass --pupum2d-checkpoint."
+        )
 
     if hasattr(args, "segment_seconds"):
         overlap_seconds = (
@@ -326,10 +328,21 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
     mask_count = sum(
         parameter.numel() for parameter in model.mask_head.parameters()
     )
+    adapter_count = (
+        sum(parameter.numel() for parameter in model.pupum2d_adapters.parameters())
+        if model.pupum2d_adapters is not None
+        else 0
+    )
+    adapter_info = (
+        f", PupuM2D adapters: {adapter_count / 1e6:.2f}M "
+        f"({config.pupum2d_num_states} states x {config.pupum2d_cond_dim} ch)"
+        if config.use_pupum2d
+        else ""
+    )
     print(
         f"{config.num_bands}-band Conformer-RoPE parameters: "
         f"{parameter_count / 1e6:.2f}M (encoder: {encoder_count / 1e6:.2f}M, "
-        f"mask head: {mask_count / 1e6:.2f}M)"
+        f"mask head: {mask_count / 1e6:.2f}M{adapter_info})"
     )
     mvsep.load_inference_weights(model, str(checkpoint))
     model.to(device).eval()
@@ -414,6 +427,13 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
         f"segment={args.segment_seconds:g}s, overlap={overlap_seconds:g}s, "
         f"mask_deadzone={mask_deadzone:g}, compile={getattr(args, 'compile', False)}"
     )
+    if config.use_pupum2d:
+        pupum2d_device = config.pupum2d_device or str(device)
+        print(
+            f"PupuM2D: checkpoint={config.pupum2d_checkpoint}, "
+            f"branch={config.pupum2d_branch}, dtype={config.pupum2d_weights_dtype}, "
+            f"device={pupum2d_device}"
+        )
     print(f"Output stems: {', '.join(args.stems)}")
 
     temporary_archive = temporary_archive_path(output_dir)
@@ -537,6 +557,34 @@ def build_parser() -> argparse.ArgumentParser:
             "to mixture in [0, 1). Default 0.0 avoids active-bin shrinkage and "
             "preserves exact mixture consistency and maximum SDR."
         ),
+    )
+    parser.add_argument(
+        "--pupum2d-checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Override frozen PupuM2D conditioning checkpoint: local directory, "
+            ".safetensors file, or Hugging Face repo/subfolder "
+            "(e.g. spellbrush/PupuM2D/pupum2dV2_25hz_small)."
+        ),
+    )
+    parser.add_argument(
+        "--pupum2d-branch",
+        choices=("student", "teacher"),
+        default=None,
+        help="Override PupuM2D encoder branch (default: keep checkpoint value).",
+    )
+    parser.add_argument(
+        "--pupum2d-dtype",
+        choices=("bf16", "fp16", "fp32"),
+        default=None,
+        help="Override precision for frozen PupuM2D weights on CUDA (default: keep checkpoint value).",
+    )
+    parser.add_argument(
+        "--pupum2d-device",
+        type=str,
+        default=None,
+        help="Override separate device for frozen PupuM2D (e.g. cuda:1).",
     )
     parser.add_argument(
         "--compile",
