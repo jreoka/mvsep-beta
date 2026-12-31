@@ -3305,7 +3305,9 @@ def validate(
     if not track_dirs:
         return [0.0 for _ in STEMS], None
     per_stem_scores: list[list[float]] = [[] for _ in STEMS]
-    for track_dir in tqdm(track_dirs, desc="Validating", leave=False):
+    val_bar = tqdm(track_dirs, desc="Validating", leave=False, dynamic_ncols=True)
+    for track_dir in val_bar:
+        track_name = os.path.basename(track_dir)
         try:
             resolved = resolve_target_paths(track_dir)
             if resolved is None:
@@ -3326,12 +3328,22 @@ def validate(
             targets = [t[..., :length].to(device) for t in targets]
             mix = torch.stack(targets).sum(dim=0)
             preds = separate_tensor(model, mix, chunk_size, overlap, device, precision, False)
-            for idx, (p, t) in enumerate(zip(preds, targets)):
+            track_postfix: dict[str, str] = {}
+            track_finite: list[float] = []
+            for idx, (stem, p, t) in enumerate(zip(STEMS, preds, targets)):
                 sc = calculate_track_sdr(p, t, chunk_size)
                 if sc is not None:
                     per_stem_scores[idx].append(sc)
+                    track_postfix[stem] = f"{sc:.2f}"
+                    if math.isfinite(sc):
+                        track_finite.append(sc)
+                else:
+                    track_postfix[stem] = "n/a"
+            if track_finite:
+                track_postfix["avg"] = f"{sum(track_finite) / len(track_finite):.2f}"
+            val_bar.set_postfix(song=track_name, **track_postfix)
         except Exception as err:
-            print(f"\nSkipping {track_dir}: {err}")
+            tqdm.write(f"Skipping {track_dir}: {err}")
     means = [sum(s)/len(s) if s else float("nan") for s in per_stem_scores]
     flat = [x for s in per_stem_scores for x in s if math.isfinite(x)]
     return means, sum(flat)/len(flat) if flat else None
@@ -3412,6 +3424,10 @@ def train(
         if stop_requested:
             raise KeyboardInterrupt
         stop_requested = True
+        os.write(
+            2,
+            b"\nCtrl+C received. Finishing current step and saving checkpoint (Ctrl+C again to force quit)...\n",
+        )
 
     prev_sig = signal.signal(signal.SIGINT, req_stop)
     progress = tqdm(initial=step, total=args.max_steps if args.max_steps > 0 else None, dynamic_ncols=True)
@@ -3496,8 +3512,16 @@ def train(
     progress.close()
     signal.signal(signal.SIGINT, prev_sig)
     if step > 0:
-        save_checkpoint(f"ckpts/checkpoint_step_{step}.pt", model, ema, optimizer, scaler, step, best_sdr, avg_loss)
+        ckpt_out = f"ckpts/checkpoint_step_{step}.pt"
+        if stop_requested:
+            print(f"Interrupted at step {step}. Saving checkpoint to {ckpt_out}...")
+        else:
+            print(f"Saving checkpoint to {ckpt_out}...")
+        save_checkpoint(ckpt_out, model, ema, optimizer, scaler, step, best_sdr, avg_loss)
         prune_old_checkpoints("ckpts", keep=3, config=model.config)
+        print(f"Saved checkpoint: {ckpt_out}")
+    elif stop_requested:
+        print("Interrupted at step 0; no checkpoint saved.")
 
 
 def read_input_audio(path: str, sample_rate: int) -> torch.Tensor:
