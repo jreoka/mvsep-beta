@@ -25,65 +25,98 @@ from tqdm import tqdm
 STEMS = ("vocals", "other")
 AUDIO_EXTENSIONS = (".wav", ".flac")
 VALIDATION_METRIC = "mean_full_track_sdr_v1"
-CHECKPOINT_FORMAT_VERSION = 1
-RUNTIME_CONFIG_FIELDS = frozenset({"use_checkpoint", "dropout", "drop_path"})
+CHECKPOINT_FORMAT_VERSION = 3
+RUNTIME_CONFIG_FIELDS = frozenset(
+    {
+        "use_checkpoint",
+        "dropout",
+        "drop_path",
+        "sfc_chunk_rows",
+        "pupum2d_repo",
+        "pupum2d_subdir",
+        "pupum2d_dir",
+        "pupum2d_branch",
+        "pupum2d_device",
+    }
+)
+
+# Exact 3-band complementary zero-phase crossover specs at 44.1 kHz
+# (n_fft, hop_length, active_bin_start, active_bin_end, num_bands)
+SUBBAND_SPECS: tuple[tuple[str, int, int, int, int, int], ...] = (
+    ("low", 4096, 512, 0, 65, 48),       # 0..689 Hz  (df=10.8 Hz, hop=11.6 ms)
+    ("mid", 2048, 256, 16, 216, 112),    # 345..4630 Hz (df=21.5 Hz, hop=5.8 ms)
+    ("high", 512, 128, 36, 257, 96),     # 3101..22050 Hz (df=86.1 Hz, hop=2.9 ms)
+)
+CROSSOVER_LOW = (400.0, 600.0)       # smooth raised-cosine transition (Hz)
+CROSSOVER_HIGH = (3500.0, 4500.0)    # smooth raised-cosine transition (Hz)
 
 
 @dataclass
 class ModelConfig:
     sample_rate: int = 44_100
-    n_fft: int = 4096
-    hop_length: int = 512
-    win_length: int = 4096
+    n_fft: int = 2048          # primary STFT used for loss
+    hop_length: int = 441
+    win_length: int = 2048
     audio_channels: int = 2
     num_stems: int = len(STEMS)
-    num_bands: int = 124
-    dim: int = 256
-    depth: int = 12
+    dim: int = 384
+    entry_depth: int = 2       # fine-rate entry axial stages
+    bottleneck_depth: int = 4  # coarse-rate (4x temporal compression) axial stages
+    exit_depth: int = 2        # fine-rate exit axial stages
+    coarse_factor: int = 4     # temporal downsampling ratio in bottleneck
     num_heads: int = 8
-    ffn_mult: float = 3.0
+    ffn_mult: float = 4.0
     dropout: float = 0.0
-    drop_path: float = 0.08
+    drop_path: float = 0.0
     use_checkpoint: bool = True
-    time_branch_width: int = 128
-    architecture: str = "bs124_conformer_rope_mask_v1"
+    sfc_dim: int = 160
+    sfc_heads: int = 8
+    sfc_ffn_mult: float = 4.0
+    sfc_chunk_rows: int = 256
+    cdf_f: int = 3             # stereo 2x2 complex deep filter freq taps (odd)
+    cdf_t: int = 3             # stereo 2x2 complex deep filter time taps (odd)
+    memory_tokens: int = 16    # global song/chunk timbre memory prototypes
+    # Default frozen foundation conditioning: PupuM2D-Huge from Hugging Face
+    use_pupum2d: bool = True
+    pupum2d_repo: str = "spellbrush/PupuM2D"
+    pupum2d_subdir: str = "pupum2dV2_25hz_huge"
+    pupum2d_dir: str = "pretrained/PupuM2D"
+    pupum2d_branch: str = "student"
+    pupum2d_pool_channels: int = 128
+    pupum2d_device: str = ""
+    cond_in_dim: int = 1024    # 8 freq bands * 128 pooled channels for PupuM2D-Huge
+    cond_num_layers: int = 33  # patch_embed + 32 transformer blocks for PupuM2D-Huge
+    architecture: str = "harmonic_subband_conformer_cdf"
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
             raise ValueError("sample_rate must be positive.")
-        if self.n_fft <= 0 or self.n_fft % 2 != 0:
-            raise ValueError("n_fft must be a positive even integer.")
-        if not 0 < self.win_length <= self.n_fft:
-            raise ValueError("win_length must be in the range [1, n_fft].")
-        if not 0 < self.hop_length <= self.win_length:
-            raise ValueError("hop_length must be in the range [1, win_length].")
         if self.audio_channels != 2:
-            raise ValueError("This trainer currently requires stereo audio_channels=2.")
+            raise ValueError("This model requires stereo audio_channels=2.")
         if self.num_stems != len(STEMS):
-            raise ValueError(
-                f"num_stems must match STEMS ({len(STEMS)}), got {self.num_stems}."
-            )
-        if self.dim <= 0 or self.depth <= 0:
-            raise ValueError("dim and depth must be positive.")
-        if self.num_heads <= 0 or self.dim % self.num_heads != 0:
-            raise ValueError(
-                f"dim ({self.dim}) must be divisible by num_heads ({self.num_heads})."
-            )
-        head_dim = self.dim // self.num_heads
-        if head_dim % 2 != 0:
-            raise ValueError(f"head_dim ({head_dim}) must be even for RoPE.")
-        if self.ffn_mult <= 0.0:
-            raise ValueError("ffn_mult must be positive.")
-        if not 0.0 <= self.dropout < 1.0:
-            raise ValueError("dropout must be in [0, 1).")
-        if not 0.0 <= self.drop_path < 1.0:
-            raise ValueError("drop_path must be in [0, 1).")
-        if self.num_bands != 124:
-            raise ValueError("This architecture is intentionally fixed at 124 bands.")
-        if self.architecture != "bs124_conformer_rope_mask_v1":
+            raise ValueError(f"num_stems must match STEMS ({len(STEMS)}).")
+        if self.dim <= 0 or self.dim % self.num_heads != 0:
+            raise ValueError("dim must be positive and divisible by num_heads.")
+        if (self.dim // self.num_heads) % 2 != 0:
+            raise ValueError("head_dim must be even for RoPE.")
+        if self.entry_depth < 0 or self.bottleneck_depth <= 0 or self.exit_depth < 0:
+            raise ValueError("Invalid stage depths.")
+        if self.coarse_factor not in (2, 4, 8):
+            raise ValueError("coarse_factor must be 2, 4, or 8.")
+        if self.sfc_dim <= 0 or self.sfc_dim % self.sfc_heads != 0:
+            raise ValueError("sfc_dim must be positive and divisible by sfc_heads.")
+        if self.cdf_f <= 0 or self.cdf_f % 2 == 0 or self.cdf_t <= 0 or self.cdf_t % 2 == 0:
+            raise ValueError("cdf_f and cdf_t must be positive odd integers.")
+        if self.architecture != "harmonic_subband_conformer_cdf":
             raise ValueError(f"Unsupported architecture {self.architecture!r}.")
-        if self.time_branch_width <= 0:
-            raise ValueError("time_branch_width must be positive.")
+
+    @property
+    def total_bands(self) -> int:
+        return sum(spec[5] for spec in SUBBAND_SPECS)
+
+    @property
+    def total_stages(self) -> int:
+        return self.entry_depth + self.bottleneck_depth + self.exit_depth
 
 
 @dataclass
@@ -116,22 +149,11 @@ def seed_worker(worker_id: int) -> None:
     np.random.seed(worker_seed)
 
 
-def training_worker_init(worker_id: int) -> None:
-    seed_worker(worker_id)
-    info = torch.utils.data.get_worker_info()
-    if info is None:
-        return
-    dataset = info.dataset
-    if hasattr(dataset, "segment_samples") and hasattr(dataset, "sample_rate"):
-        _pink_noise(dataset.segment_samples, dataset.sample_rate)
-
-
 def clean_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    cleaned: dict[str, torch.Tensor] = {}
-    for key, value in state_dict.items():
-        key = key.replace("_orig_mod.", "").replace("._orig_mod", "")
-        cleaned[key] = value
-    return cleaned
+    return {
+        k.replace("_orig_mod.", "").replace("._orig_mod", ""): v
+        for k, v in state_dict.items()
+    }
 
 
 def model_configs_compatible(
@@ -195,67 +217,6 @@ def db_to_gain(db: float) -> float:
     return 10.0 ** (db / 20.0)
 
 
-def build_bs_bands(
-    n_fft: int,
-    num_bands: int,
-) -> list[tuple[int, int]]:
-    freq_bins = n_fft // 2 + 1
-    if num_bands <= 0:
-        raise ValueError("num_bands must be positive.")
-    if num_bands > freq_bins:
-        raise ValueError(
-            f"Cannot create {num_bands} non-empty bands from {freq_bins} bins."
-        )
-
-    if n_fft == 4096 and num_bands == 124:
-        # 2049 bins total across 124 psychoacoustic bands (7 exact-width groups,
-        # max band width 57 -> max feature_width 228 <= dim=256, zero bottleneck).
-        widths = (
-            [2] * 48
-            + [4] * 24
-            + [12] * 14
-            + [24] * 10
-            + [48] * 15
-            + [56] * 12
-            + [57]
-        )
-    else:
-        positions = torch.linspace(0.0, 1.0, num_bands + 1)
-        boundaries = torch.round(positions.square() * freq_bins).long()
-        boundaries[0] = 0
-        boundaries[-1] = freq_bins
-        for index in range(1, num_bands):
-            minimum = int(boundaries[index - 1]) + 1
-            maximum = freq_bins - (num_bands - index)
-            boundaries[index] = boundaries[index].clamp(min=minimum, max=maximum)
-        widths = [
-            int(boundaries[index + 1] - boundaries[index])
-            for index in range(num_bands)
-        ]
-
-    if len(widths) != num_bands or sum(widths) != freq_bins:
-        raise RuntimeError(
-            f"Invalid band layout: {len(widths)} bands cover {sum(widths)} bins; "
-            f"expected {num_bands} bands covering {freq_bins} bins."
-        )
-    if any(width <= 0 for width in widths):
-        raise RuntimeError("Band layout contains an empty band.")
-
-    bands: list[tuple[int, int]] = []
-    start = 0
-    for width in widths:
-        end = start + width
-        bands.append((start, end))
-        start = end
-
-    coverage = torch.zeros(freq_bins, dtype=torch.int64)
-    for start, end in bands:
-        coverage[start:end] += 1
-    if not torch.all(coverage == 1):
-        raise RuntimeError("BS band construction must cover every bin exactly once.")
-    return bands
-
-
 def make_stft(
     audio: torch.Tensor,
     n_fft: int,
@@ -299,6 +260,162 @@ def make_istft(
     return audio.reshape(*original_shape, length)
 
 
+# =============================================================================
+# 1. Exact Complementary Variable-Rate Multi-Resolution Complex Filterbank
+# =============================================================================
+
+def _raised_cosine_ramp(freqs: torch.Tensor, f0: float, f1: float) -> torch.Tensor:
+    t = ((freqs - f0) / max(f1 - f0, 1e-6)).clamp(0.0, 1.0)
+    return 0.5 * (1.0 - torch.cos(math.pi * t))
+
+
+class MultiSubbandBank(nn.Module):
+    """Exact amplitude-complementary zero-phase 3-band filterbank:
+        H_low(f) + H_mid(f) + H_high(f) == 1.0 identically at every FFT bin.
+    Analyzes each band at its optimal time-frequency resolution:
+        low  (0..689 Hz):     n_fft=4096, hop=512 (df=10.8 Hz, hop=11.6 ms) -> 65 active bins
+        mid  (345..4630 Hz):  n_fft=2048, hop=256 (df=21.5 Hz, hop=5.8 ms)  -> 200 active bins
+        high (3101..22050 Hz):n_fft=512,  hop=128 (df=86.1 Hz, hop=2.9 ms)  -> 221 active bins
+    Reconstruction sums the 3 band iSTFTs directly (>73 dB worst-case crossover SNR).
+    """
+
+    def __init__(self, sample_rate: int = 44_100):
+        super().__init__()
+        self.sample_rate = sample_rate
+        self.specs = SUBBAND_SPECS
+        self.base_hop = self.specs[0][2]  # 512
+        for name, n_fft, _hop, _b0, _b1, _k in self.specs:
+            self.register_buffer(
+                f"win_{name}", torch.hann_window(n_fft, dtype=torch.float32), persistent=False
+            )
+        self._filter_cache: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+    def _get_crossover(
+        self, length: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = (length, device)
+        cached = self._filter_cache.get(key)
+        if cached is not None:
+            return cached
+        freqs = torch.fft.rfftfreq(length, 1.0 / float(self.sample_rate)).to(device=device)
+        h_low = 1.0 - _raised_cosine_ramp(freqs, CROSSOVER_LOW[0], CROSSOVER_LOW[1])
+        h_high = _raised_cosine_ramp(freqs, CROSSOVER_HIGH[0], CROSSOVER_HIGH[1])
+        h_mid = (1.0 - h_low - h_high).clamp_min(0.0)
+        # Re-normalize defensively for exact float32 partition of unity
+        total = (h_low + h_mid + h_high).clamp_min(1e-12)
+        filters = (h_low / total, h_mid / total, h_high / total)
+        if len(self._filter_cache) > 8:
+            self._filter_cache.clear()
+        self._filter_cache[key] = filters
+        return filters
+
+    def analyze(
+        self, audio: torch.Tensor
+    ) -> tuple[dict[str, torch.Tensor], int, int]:
+        """audio: [B, C, L] -> (active_specs dict of [B, C, F_b, T_b] complex64, orig_len, pad_len)."""
+        orig_len = audio.shape[-1]
+        pad_rem = (-orig_len) % self.base_hop
+        pad_len = orig_len + pad_rem
+        audio_f = F.pad(audio.float(), (0, pad_rem)) if pad_rem > 0 else audio.float()
+
+        edge = min(2048, max(0, pad_len - 1))
+        if edge > 0:
+            ext_audio = F.pad(audio_f, (edge, edge), mode="reflect")
+            ext_len = pad_len + 2 * edge
+        else:
+            ext_audio = audio_f
+            ext_len = pad_len
+
+        h_low, h_mid, h_high = self._get_crossover(ext_len, audio_f.device)
+        spec_full = torch.fft.rfft(ext_audio, n=ext_len, dim=-1)
+        end = edge + pad_len
+        band_waves = (
+            torch.fft.irfft(spec_full * h_low, n=ext_len, dim=-1)[..., edge:end],
+            torch.fft.irfft(spec_full * h_mid, n=ext_len, dim=-1)[..., edge:end],
+            torch.fft.irfft(spec_full * h_high, n=ext_len, dim=-1)[..., edge:end],
+        )
+
+        active_specs: dict[str, torch.Tensor] = {}
+        for (name, n_fft, hop, b0, b1, _k), wave_b in zip(self.specs, band_waves):
+            win = getattr(self, f"win_{name}")
+            full_stft = make_stft(wave_b, n_fft, hop, n_fft, win)  # [B, C, F_full, T_b]
+            active_specs[name] = full_stft[..., b0:b1, :].contiguous()
+        return active_specs, orig_len, pad_len
+
+    def synthesize(
+        self,
+        active_specs: dict[str, torch.Tensor],
+        orig_len: int,
+        pad_len: int,
+    ) -> torch.Tensor:
+        """Reconstruct waveform from active subband complex specs.
+        Supports both [B, C, F_b, T_b] and [B, S, C, F_b, T_b].
+        """
+        out_audio: torch.Tensor | None = None
+        for name, n_fft, hop, b0, b1, _k in self.specs:
+            act = active_specs[name].to(torch.complex64)
+            freq_bins = n_fft // 2 + 1
+            full_shape = list(act.shape)
+            full_shape[-2] = freq_bins
+            full_spec = act.new_zeros(full_shape)
+            full_spec[..., b0:b1, :] = act
+            win = getattr(self, f"win_{name}")
+            wave_b = make_istft(full_spec, pad_len, n_fft, hop, n_fft, win)
+            out_audio = wave_b if out_audio is None else (out_audio + wave_b)
+        assert out_audio is not None
+        return out_audio[..., :orig_len]
+
+
+def _hz_to_mel(hz: torch.Tensor) -> torch.Tensor:
+    return 2595.0 * torch.log10(1.0 + hz / 700.0)
+
+
+def _mel_to_hz(mel: torch.Tensor) -> torch.Tensor:
+    return 700.0 * (torch.pow(10.0, mel / 2595.0) - 1.0)
+
+
+def build_subband_mel_geometry(
+    sample_rate: int,
+    n_fft: int,
+    b0: int,
+    b1: int,
+    num_bands: int,
+    num_heads: int,
+    min_bias: float = -12.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns (pos_bias [H, num_bands, F_active], center_hz [num_bands])."""
+    freq_bins = b1 - b0
+    bin_hz = (torch.arange(b0, b1, dtype=torch.float32)) * (sample_rate / float(n_fft))
+    bin_mel = _hz_to_mel(bin_hz)
+    mel_min = float(bin_mel[0])
+    mel_max = float(bin_mel[-1])
+    centers_mel = torch.linspace(mel_min, mel_max, num_bands, dtype=torch.float32)
+    centers_hz = _mel_to_hz(centers_mel).clamp_min(10.0)
+    step = (mel_max - mel_min) / float(max(1, num_bands - 1))
+
+    nearest_idx = torch.searchsorted(bin_mel, centers_mel).clamp(1, max(1, freq_bins - 1))
+    local_bin_gap = (bin_mel[nearest_idx] - bin_mel[nearest_idx - 1]).clamp_min(1e-3)
+    head_scales = (
+        torch.tensor([1.0])
+        if num_heads == 1
+        else torch.linspace(0.55, 1.45, num_heads, dtype=torch.float32)
+    )
+    base_sigma = torch.maximum(torch.full_like(local_bin_gap, step), 0.75 * local_bin_gap)
+    sigma = head_scales[:, None, None] * base_sigma[None, :, None]
+    diff = bin_mel[None, None, :] - centers_mel[None, :, None]
+    bias = (-0.5 * (diff / sigma.clamp_min(1e-3)).square()).clamp_min(min_bias).contiguous()
+    return bias, centers_hz
+
+
+# =============================================================================
+# 2. Rotary Embeddings: Standard Time RoPE + Continuous Log-Frequency RoPE
+# =============================================================================
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
 class RotaryEmbedding(nn.Module):
     def __init__(self, head_dim: int, base: float = 10_000.0):
         super().__init__()
@@ -313,10 +430,7 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("_sin_cached", torch.empty(0), persistent=False)
 
     def _get_cos_sin(
-        self,
-        seq_len: int,
-        device: torch.device,
-        dtype: torch.dtype,
+        self, seq_len: int, device: torch.device, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if (
             not torch.compiler.is_compiling()
@@ -324,10 +438,7 @@ class RotaryEmbedding(nn.Module):
             and self._cos_cached.device == device
             and self._cos_cached.dtype == dtype
         ):
-            return (
-                self._cos_cached[:, :seq_len, :, :],
-                self._sin_cached[:, :seq_len, :, :],
-            )
+            return self._cos_cached[:, :seq_len], self._sin_cached[:, :seq_len]
         positions = torch.arange(seq_len, device=device, dtype=torch.float32)
         freqs = torch.outer(positions, self.inv_freq.to(device=device, dtype=torch.float32))
         emb = torch.cat((freqs, freqs), dim=-1)
@@ -339,38 +450,83 @@ class RotaryEmbedding(nn.Module):
             self._cached_len = seq_len
         return cos, sin
 
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # q, k are contiguous [B, L, H, head_dim]
+    def forward(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         cos, sin = self._get_cos_sin(q.shape[1], q.device, q.dtype)
-        q_rot = (q * cos) + (_rotate_half(q) * sin)
-        k_rot = (k * cos) + (_rotate_half(k) * sin)
-        return q_rot, k_rot
+        return (q * cos) + (_rotate_half(q) * sin), (k * cos) + (_rotate_half(k) * sin)
 
 
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    half = x.shape[-1] // 2
-    x1 = x[..., :half]
-    x2 = x[..., half:]
-    return torch.cat((-x2, x1), dim=-1)
+class LogFreqRotaryEmbedding(nn.Module):
+    """Continuous Log-Frequency RoPE for exact pitch-shift / harmonic-interval equivariance:
+    positions are octave coordinates u_k = log2(max(f_k, 20 Hz) / 20 Hz), so dot products
+    depend purely on u_j - u_i = log2(f_j / f_i) regardless of fundamental pitch height.
+    """
+
+    def __init__(
+        self,
+        head_dim: int,
+        band_center_hz: torch.Tensor,
+        f_ref: float = 20.0,
+        min_omega: float = 0.4,   # ~15.7-octave period
+        max_omega: float = 32.0,  # ~0.196-octave (~2.3 semitone) period; alias-free across mid/high bands
+    ):
+        super().__init__()
+        if head_dim % 2 != 0:
+            raise ValueError(f"LogFreqRoPE requires even head_dim, got {head_dim}.")
+        octaves = torch.log2(band_center_hz.float().clamp_min(f_ref) / f_ref)
+        omegas = torch.logspace(
+            math.log10(min_omega), math.log10(max_omega), head_dim // 2, dtype=torch.float32
+        )
+        angles = torch.outer(octaves, omegas)
+        emb = torch.cat((angles, angles), dim=-1)
+        self.register_buffer("cos_tab", emb.cos()[None, :, None, :], persistent=False)
+        self.register_buffer("sin_tab", emb.sin()[None, :, None, :], persistent=False)
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        cos = self.cos_tab.to(device=q.device, dtype=q.dtype)
+        sin = self.sin_tab.to(device=q.device, dtype=q.dtype)
+        return (q * cos) + (_rotate_half(q) * sin), (k * cos) + (_rotate_half(k) * sin)
 
 
-class ConformerRoPEBlock(nn.Module):
-    """Conformer-RoFormer axial block:
-    1) Multi-scale gated depthwise local conv module (k=3 + k=7)
-    2) QK-RMSNorm + RoPE + FlashAttention-2 with per-element sigmoid output gate
-    3) Full-capacity SwiGLU FFN
+# =============================================================================
+# 3. Core Conformer-LogFreqRoPE Block, Timbre Memory & Two-Rate Backbone
+# =============================================================================
+
+def _swiglu_hidden_dim(dim: int, ffn_mult: float) -> int:
+    return max(64, int(round(dim * ffn_mult * (2.0 / 3.0) / 64.0)) * 64)
+
+
+class SwiGLUFFN(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        ffn_mult: float = 4.0,
+        dropout: float = 0.0,
+        residual_scale: float = 1.0,
+    ):
+        super().__init__()
+        hidden = _swiglu_hidden_dim(dim, ffn_mult)
+        self.w_in = nn.Linear(dim, hidden * 2, bias=False)
+        self.w_out = nn.Linear(hidden, dim, bias=False)
+        self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
+        nn.init.normal_(self.w_in.weight, std=1.0 / math.sqrt(dim))
+        nn.init.normal_(self.w_out.weight, std=(1.0 / math.sqrt(hidden)) * residual_scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, val = self.w_in(x).chunk(2, dim=-1)
+        return self.w_out(self.drop(F.silu(gate) * val))
+
+
+class ConformerBlock(nn.Module):
+    """Axial Conformer block with gated depthwise k=7 conv, QK-RMSNorm + RoPE / LogFreqRoPE,
+    FlashAttention-2, and SwiGLU FFN.
     """
 
     def __init__(
         self,
         dim: int,
         num_heads: int = 8,
-        ffn_mult: float = 3.0,
-        rope_base: float = 10_000.0,
+        ffn_mult: float = 4.0,
+        rope: nn.Module | None = None,
         dropout: float = 0.0,
         residual_scale: float = 1.0,
     ):
@@ -379,704 +535,1304 @@ class ConformerRoPEBlock(nn.Module):
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.dropout = dropout
-        ffn_hidden = max(64, int(round(dim * ffn_mult / 64.0)) * 64)
 
-        # 1. Multi-scale gated local convolution sub-block
         self.conv_norm = nn.RMSNorm(dim)
         self.conv_in = nn.Linear(dim, dim * 2, bias=False)
-        self.dw_conv3 = nn.Conv1d(dim, dim, kernel_size=3, padding=1, groups=dim)
         self.dw_conv7 = nn.Conv1d(dim, dim, kernel_size=7, padding=3, groups=dim)
         self.conv_mid_norm = nn.RMSNorm(dim)
         self.conv_out = nn.Linear(dim, dim, bias=False)
 
-        # 2. Gated RoPE Self-Attention sub-block with QK-RMSNorm
         self.attn_norm = nn.RMSNorm(dim)
-        self.qkvg_proj = nn.Linear(dim, dim * 4, bias=False)
+        self.qkv_proj = nn.Linear(dim, dim * 3, bias=False)
         self.q_norm = nn.RMSNorm(self.head_dim)
         self.k_norm = nn.RMSNorm(self.head_dim)
-        self.rope = RotaryEmbedding(self.head_dim, base=rope_base)
+        self.rope = rope if rope is not None else RotaryEmbedding(self.head_dim)
         self.attn_out = nn.Linear(dim, dim, bias=False)
 
-        # 3. SwiGLU FFN sub-block
         self.ffn_norm = nn.RMSNorm(dim)
-        self.ffn_in = nn.Linear(dim, ffn_hidden * 2, bias=False)
-        self.ffn_out = nn.Linear(ffn_hidden, dim, bias=False)
-
+        self.ffn = SwiGLUFFN(dim, ffn_mult=ffn_mult, dropout=dropout, residual_scale=residual_scale)
         self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
-        self._init_weights(residual_scale)
 
-    def _init_weights(self, residual_scale: float) -> None:
-        in_std = 1.0 / math.sqrt(self.dim)
-        for proj in (self.conv_in, self.qkvg_proj, self.ffn_in):
-            nn.init.normal_(proj.weight, std=in_std)
-        nn.init.zeros_(self.dw_conv3.bias)
+        in_std = 1.0 / math.sqrt(dim)
+        nn.init.normal_(self.conv_in.weight, std=in_std)
         nn.init.zeros_(self.dw_conv7.bias)
         nn.init.normal_(self.conv_out.weight, std=in_std * residual_scale)
+        nn.init.normal_(self.qkv_proj.weight, std=in_std)
         nn.init.normal_(self.attn_out.weight, std=in_std * residual_scale)
-        ffn_out_std = (1.0 / math.sqrt(self.ffn_out.in_features)) * residual_scale
-        nn.init.normal_(self.ffn_out.weight, std=ffn_out_std)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch_eff, seq_len, dim = x.shape
 
-        # Sub-block 1: Gated Multi-Scale Depthwise Convolution
         h = self.conv_norm(x)
         u, gate_c = self.conv_in(h).chunk(2, dim=-1)
         u_t = (u * torch.sigmoid(gate_c)).transpose(1, 2)
-        conv_feat = (self.dw_conv3(u_t) + self.dw_conv7(u_t)) * 0.70710678
-        conv_feat = F.silu(self.conv_mid_norm(conv_feat.transpose(1, 2)))
+        conv_feat = F.silu(self.conv_mid_norm(self.dw_conv7(u_t).transpose(1, 2))).to(dtype=u.dtype)
         x = x + self.drop(self.conv_out(conv_feat))
 
-        # Sub-block 2: QK-Norm RoPE FlashAttention with Sigmoid Output Gate
-        # Keep q, k, v in contiguous [B, L, H, head_dim] until SDPA transpose view
-        # so q, k, v share identical strides and dispatch directly to FlashAttention-2.
         h = self.attn_norm(x)
-        q, k, v, attn_gate = self.qkvg_proj(h).chunk(4, dim=-1)
+        q, k, v = self.qkv_proj(h).chunk(3, dim=-1)
         q = self.q_norm(q.reshape(batch_eff, seq_len, self.num_heads, self.head_dim))
         k = self.k_norm(k.reshape(batch_eff, seq_len, self.num_heads, self.head_dim))
         v = v.reshape(batch_eff, seq_len, self.num_heads, self.head_dim)
         q, k = self.rope(q, k)
+        q = q.to(dtype=v.dtype)
+        k = k.to(dtype=v.dtype)
 
-        attn_p = self.dropout if self.training else 0.0
         attn = F.scaled_dot_product_attention(
             q.transpose(1, 2),
             k.transpose(1, 2),
             v.transpose(1, 2),
-            dropout_p=attn_p,
+            dropout_p=self.dropout if self.training else 0.0,
         )
         attn = attn.transpose(1, 2).reshape(batch_eff, seq_len, dim)
-        attn = attn * torch.sigmoid(attn_gate)
         x = x + self.drop(self.attn_out(attn))
-
-        # Sub-block 3: SwiGLU FFN
-        h = self.ffn_norm(x)
-        ffn_gate, ffn_val = self.ffn_in(h).chunk(2, dim=-1)
-        ffn = F.silu(ffn_gate) * ffn_val
-        x = x + self.drop(self.ffn_out(self.drop(ffn)))
+        x = x + self.drop(self.ffn(self.ffn_norm(x)))
         return x
 
 
-class DualPathEncoder(nn.Module):
-    def __init__(self, config: ModelConfig):
+class TimbreMemoryModule(nn.Module):
+    """Extracts M global song/chunk timbre & stereo-placement prototypes from the entire
+    coarse sequence and injects them back via zero-initialized gated cross-attention.
+    Lets dense chorus frames lock onto clean verse vocal identity templates.
+    """
+
+    def __init__(self, dim: int, num_heads: int = 8, num_prototypes: int = 16):
         super().__init__()
-        self.depth = config.depth
-        self.drop_path = config.drop_path
-        res_scale = 1.0 / math.sqrt(2.0 * config.depth)
-        self.time_layers = nn.ModuleList(
-            ConformerRoPEBlock(
-                dim=config.dim,
-                num_heads=config.num_heads,
-                ffn_mult=config.ffn_mult,
-                rope_base=10_000.0,
-                dropout=config.dropout,
-                residual_scale=res_scale,
-            )
-            for _ in range(config.depth)
-        )
-        self.freq_layers = nn.ModuleList(
-            ConformerRoPEBlock(
-                dim=config.dim,
-                num_heads=config.num_heads,
-                ffn_mult=config.ffn_mult,
-                rope_base=1_000.0,
-                dropout=config.dropout,
-                residual_scale=res_scale,
-            )
-            for _ in range(config.depth)
-        )
-        # Symmetric U-Net long skip highways from early layers to late layers
-        self.num_unet_skips = config.depth // 2
-        if self.num_unet_skips > 0:
-            self.unet_skip_gates = nn.Parameter(
-                torch.full((self.num_unet_skips, config.dim), 0.1)
-            )
-        else:
-            self.register_parameter("unet_skip_gates", None)
-        self.skip_proj = nn.Linear(config.dim, config.dim, bias=False)
-        nn.init.eye_(self.skip_proj.weight)
-        self.output_norm = nn.RMSNorm(config.dim)
-        self.use_checkpoint = config.use_checkpoint
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.prototypes = nn.Parameter(torch.randn(1, num_prototypes, dim) * 0.02)
+        self.sum_proj = nn.Linear(dim * 2, dim, bias=False)
+        self.norm_p = nn.RMSNorm(dim)
+        self.norm_s = nn.RMSNorm(dim)
+        self.q_pool = nn.Linear(dim, dim, bias=False)
+        self.kv_pool = nn.Linear(dim, dim * 2, bias=False)
+        self.out_pool = nn.Linear(dim, dim, bias=False)
 
-    def compile_layers(self, mode: str = "default") -> None:
-        for unit in (*self.time_layers, *self.freq_layers):
-            unit.compile(mode=mode, dynamic=False)
+        self.norm_x = nn.RMSNorm(dim)
+        self.norm_m = nn.RMSNorm(dim)
+        self.q_inj = nn.Linear(dim, dim, bias=False)
+        self.kv_inj = nn.Linear(dim, dim * 2, bias=False)
+        self.out_inj = nn.Linear(dim, dim, bias=False)
+        self.gate = nn.Parameter(torch.zeros(dim))
 
-    @staticmethod
-    def _run_module(
-        module: nn.Module,
-        x: torch.Tensor,
-        use_checkpoint: bool,
-    ) -> torch.Tensor:
-        if not use_checkpoint:
-            return module(x)
-        return checkpoint(module, x, use_reentrant=False)
-
-    def _drop_keep_mask(
+    def _mha(
         self,
-        batch: int,
-        drop_prob: float,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> torch.Tensor | None:
-        if not self.training or drop_prob <= 0.0:
-            return None
-        keep_prob = 1.0 - drop_prob
-        mask = (torch.rand(batch, 1, 1, 1, device=device) < keep_prob).to(dtype)
-        return mask / keep_prob
+        q_in: torch.Tensor,
+        kv_in: torch.Tensor,
+        q_proj: nn.Linear,
+        kv_proj: nn.Linear,
+        o_proj: nn.Linear,
+    ) -> torch.Tensor:
+        b, lq, d = q_in.shape
+        lk = kv_in.shape[1]
+        q = q_proj(q_in).reshape(b, lq, self.num_heads, self.head_dim).transpose(1, 2)
+        k, v = kv_proj(kv_in).chunk(2, dim=-1)
+        k = k.reshape(b, lk, self.num_heads, self.head_dim).transpose(1, 2).to(q.dtype)
+        v = v.reshape(b, lk, self.num_heads, self.head_dim).transpose(1, 2).to(q.dtype)
+        out = F.scaled_dot_product_attention(q, k, v)
+        return o_proj(out.transpose(1, 2).reshape(b, lq, d))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        batch, frames, bands, dim = x.shape
-        should_checkpoint = (
-            self.use_checkpoint and torch.is_grad_enabled() and x.requires_grad
+        # x: [B, T_c, K, D]
+        b, t_c, k_bands, dim = x.shape
+        mean_tok = x.mean(dim=2)
+        max_tok = x.amax(dim=2)
+        summary = self.sum_proj(torch.cat((mean_tok, max_tok), dim=-1))  # [B, T_c, D]
+
+        p = self.prototypes.expand(b, -1, -1).to(dtype=summary.dtype, device=summary.device)
+        mem = p + self._mha(
+            self.norm_p(p), self.norm_s(summary), self.q_pool, self.kv_pool, self.out_pool
+        )  # [B, M, D]
+
+        # Broadcast memory back to every (t, k) token with zero-init tanh gate
+        flat_x = x.reshape(b, t_c * k_bands, dim)
+        inj = self._mha(
+            self.norm_x(flat_x), self.norm_m(mem), self.q_inj, self.kv_inj, self.out_inj
         )
-        stem_skip = self.skip_proj(x)
-        total_blocks = max(1, 2 * self.depth - 1)
-        unet_skips: list[torch.Tensor] = []
-        pop_start = self.depth - self.num_unet_skips
-
-        for layer_idx, (time_layer, freq_layer) in enumerate(
-            zip(self.time_layers, self.freq_layers)
-        ):
-            if layer_idx >= pop_start and self.unet_skip_gates is not None:
-                skip_idx = layer_idx - pop_start
-                gate = self.unet_skip_gates[skip_idx].to(
-                    device=x.device, dtype=x.dtype
-                )
-                x = x + unet_skips.pop() * gate
-
-            p_time = self.drop_path * (2 * layer_idx) / total_blocks
-            keep_t = self._drop_keep_mask(batch, p_time, x.device, x.dtype)
-            time_in = x.permute(0, 2, 1, 3).reshape(batch * bands, frames, dim)
-            time_out = self._run_module(time_layer, time_in, should_checkpoint)
-            time_out = time_out.reshape(batch, bands, frames, dim).permute(0, 2, 1, 3)
-            x = time_out if keep_t is None else x + (time_out - x) * keep_t
-
-            p_freq = self.drop_path * (2 * layer_idx + 1) / total_blocks
-            keep_f = self._drop_keep_mask(batch, p_freq, x.device, x.dtype)
-            freq_in = x.reshape(batch * frames, bands, dim)
-            freq_out = self._run_module(freq_layer, freq_in, should_checkpoint)
-            freq_out = freq_out.reshape(batch, frames, bands, dim)
-            x = freq_out if keep_f is None else x + (freq_out - x) * keep_f
-
-            if layer_idx < self.num_unet_skips:
-                unet_skips.append(x)
-
-        return self.output_norm(x + stem_skip)
+        gate = torch.tanh(self.gate).to(dtype=flat_x.dtype, device=flat_x.device)
+        return (flat_x + inj * gate).reshape(b, t_c, k_bands, dim)
 
 
-class BandInputGroup(nn.Module):
-    def __init__(
-        self,
-        config: ModelConfig,
-        bands: Sequence[tuple[int, int]],
-        band_ids: Sequence[int],
-        band_width: int,
-    ):
+def align_features_to_timestamps(
+    features: torch.Tensor,
+    src_times: torch.Tensor,
+    dst_times: torch.Tensor,
+) -> torch.Tensor:
+    """Linearly interpolate [B, T_src, C] from physical timestamps src_times [T_src]
+    onto dst_times [T_dst] (clamping at endpoints). Matches Stem Fission's exact
+    frame-center alignment between PupuM2D (25 Hz) and fine/coarse separator grids.
+    """
+    t_src = features.shape[1]
+    if t_src == 1:
+        return features.expand(-1, dst_times.shape[0], -1)
+    src_t = src_times.to(device=features.device, dtype=torch.float32)
+    dst_t = dst_times.to(device=features.device, dtype=torch.float32)
+    idx_hi = torch.searchsorted(src_t, dst_t).clamp(1, t_src - 1)
+    idx_lo = idx_hi - 1
+    t_lo = src_t[idx_lo]
+    t_hi = src_t[idx_hi]
+    alpha = ((dst_t - t_lo) / (t_hi - t_lo).clamp_min(1e-8)).clamp(0.0, 1.0)
+    alpha = alpha.to(dtype=features.dtype)[None, :, None]
+    f_lo = features.index_select(1, idx_lo)
+    f_hi = features.index_select(1, idx_hi)
+    return f_lo + alpha * (f_hi - f_lo)
+
+
+class CondAdapter(nn.Module):
+    """Zero-initialized gated adapter injecting frozen frequency-aware PupuM2D-Huge
+    features (Flamingo/ControlNet style; exact identity at init).
+    """
+
+    def __init__(self, ssl_in_dim: int, num_layers: int, dim: int, hidden: int = 512):
         super().__init__()
-        self.band_width = band_width
-        self.audio_channels = config.audio_channels
-        self.feature_width = band_width * config.audio_channels * 2
-        self.num_group_bands = len(band_ids)
-
-        self.register_buffer(
-            "band_ids", torch.tensor(band_ids, dtype=torch.long), persistent=False
-        )
-        freq_indices = torch.empty(
-            self.num_group_bands, band_width, dtype=torch.long
-        )
-        for local_index, band_id in enumerate(band_ids):
-            start, end = bands[band_id]
-            width = end - start
-            if width != band_width:
-                raise ValueError(
-                    f"Band {band_id} width {width} does not match group width {band_width}."
-                )
-            freq_indices[local_index] = torch.arange(start, end, dtype=torch.long)
-
-        self.register_buffer("freq_indices", freq_indices, persistent=False)
-
-        self.gamma = nn.Parameter(
-            torch.ones(self.num_group_bands, self.feature_width)
-        )
-        self.weight = nn.Parameter(
-            torch.empty(self.num_group_bands, self.feature_width, config.dim)
-        )
-        self.bias = nn.Parameter(
-            torch.zeros(self.num_group_bands, config.dim)
-        )
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        bound = math.sqrt(6.0 / (self.feature_width + self.weight.shape[-1]))
-        nn.init.uniform_(self.weight, -bound, bound)
-        nn.init.ones_(self.gamma)
-        nn.init.zeros_(self.bias)
+        self.layer_weights = nn.Parameter(torch.zeros(num_layers, ssl_in_dim))
+        self.fc1 = nn.Linear(ssl_in_dim, hidden, bias=False)
+        self.dw_conv = nn.Conv1d(hidden, hidden, kernel_size=3, padding=1, groups=hidden)
+        self.fc2 = nn.Linear(hidden, dim, bias=False)
+        self.gate = nn.Parameter(torch.zeros(dim))
 
     def forward(
         self,
-        real_imag: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Compute normalization and quadratic stereo spatial cues in fp32
-        gathered = real_imag[:, :, self.freq_indices].float()
-
-        # Quadratic stereo spatial features per (B, T, band): Mid/Side ratio & L/R coherence
-        left_r = gathered[..., 0, 0]
-        left_i = gathered[..., 0, 1]
-        right_r = gathered[..., 1, 0]
-        right_i = gathered[..., 1, 1]
-
-        inv_bins = 1.0 / float(self.band_width)
-        mid_pow = (0.25 * inv_bins) * (
-            (left_r + right_r).square() + (left_i + right_i).square()
-        ).sum(dim=-1)
-        side_pow = (0.25 * inv_bins) * (
-            (left_r - right_r).square() + (left_i - right_i).square()
-        ).sum(dim=-1)
-        ms_log_ratio = (
-            0.5 * torch.log((mid_pow + 1e-7) / (side_pow + 1e-7))
-        ).clamp(-8.0, 8.0) / 8.0
-
-        left_pow = (left_r.square() + left_i.square()).sum(dim=-1)
-        right_pow = (right_r.square() + right_i.square()).sum(dim=-1)
-        cross_r = (left_r * right_r + left_i * right_i).sum(dim=-1)
-        cross_i = (left_i * right_r - left_r * right_i).sum(dim=-1)
-        coh_denom = (left_pow * right_pow).clamp_min(0.0).sqrt() + 1e-7
-        coh_real = (cross_r / coh_denom).clamp(-1.0, 1.0)
-        coh_imag = (cross_i / coh_denom).clamp(-1.0, 1.0)
-        spatial_cues = torch.stack((ms_log_ratio, coh_real, coh_imag), dim=-1)
-
-        features = gathered.reshape(
-            gathered.shape[0],
-            gathered.shape[1],
-            self.num_group_bands,
-            self.feature_width,
+        ssl_states: torch.Tensor,
+        target_frames: int,
+        src_times: torch.Tensor,
+        dst_hop_sec: float,
+        dst_offset_sec: float = 0.0,
+    ) -> torch.Tensor:
+        # ssl_states: [B, L, T_ssl, C_ssl]
+        w = torch.softmax(self.layer_weights.float(), dim=0).to(dtype=ssl_states.dtype)
+        fused = torch.einsum("bltc,lc->btc", ssl_states, w)  # [B, T_ssl, C_ssl]
+        dst_times = (
+            torch.arange(target_frames, device=fused.device, dtype=torch.float32)
+            * float(dst_hop_sec)
+            + float(dst_offset_sec)
         )
-        mean_square = features.square().mean(dim=-1, keepdim=True)
-        features = features * torch.rsqrt(mean_square + 1e-7)
-        features = features * self.gamma[None, None].float()
+        fused = align_features_to_timestamps(fused, src_times, dst_times)
+        h = self.fc1(fused)
+        h = F.silu(self.dw_conv(h.transpose(1, 2)).transpose(1, 2))
+        out = self.fc2(h) * torch.tanh(self.gate).to(dtype=h.dtype, device=h.device)
+        return out.unsqueeze(2)  # [B, T, 1, D] broadcast over bands
 
-        tokens = torch.einsum("btni,nid->btnd", features, self.weight) + self.bias
-        return tokens, mean_square.squeeze(-1), spatial_cues
 
+class TwoRateHarmonicBackbone(nn.Module):
+    """Fine-rate entry -> 4x temporally compressed bottleneck w/ Timbre Memory -> fine-rate exit.
+    Uses standard RoPE on time and continuous LogFreqRotaryEmbedding on frequency.
+    """
 
-class BandSplit(nn.Module):
-    SPATIAL_ENERGY_DIM = 7
-    LOCAL_ANCHOR_FRAMES = 173  # ~2.0s @ hop=512, sr=44.1kHz (sliding-window consistent)
-
-    def __init__(self, config: ModelConfig, bands: Sequence[tuple[int, int]]):
+    def __init__(self, config: ModelConfig, band_center_hz: torch.Tensor):
         super().__init__()
         self.dim = config.dim
-        self.num_bands = len(bands)
-        grouped_ids: dict[int, list[int]] = {}
-        for band_id, (start, end) in enumerate(bands):
-            band_width = end - start
-            grouped_ids.setdefault(band_width, []).append(band_id)
+        self.drop_path = config.drop_path
+        self.use_checkpoint = config.use_checkpoint
+        self.coarse_factor = config.coarse_factor
+        self.total_stages = config.total_stages
+        self.fine_hop_sec = float(SUBBAND_SPECS[0][2]) / float(config.sample_rate)
+        self.coarse_hop_sec = self.fine_hop_sec * float(config.coarse_factor)
+        self.coarse_offset_sec = 0.5 * float(config.coarse_factor - 1) * self.fine_hop_sec
+        res_scale = 1.0 / math.sqrt(2.0 * max(1, self.total_stages))
+        head_dim = config.dim // config.num_heads
 
-        self.groups = nn.ModuleList(
-            BandInputGroup(config, bands, ids, band_width)
-            for band_width, ids in sorted(grouped_ids.items())
-        )
-        self.register_buffer(
-            "band_feature_counts",
-            torch.tensor(
-                [(end - start) * config.audio_channels * 2 for start, end in bands],
-                dtype=torch.float32,
-            ),
-            persistent=False,
-        )
-
-        freq_bins = config.n_fft // 2 + 1
-        metadata = []
-        for start, end in bands:
-            center = 0.5 * (start + end - 1)
-            width = end - start
-            center_hz = center * config.sample_rate / config.n_fft
-            width_hz = width * config.sample_rate / config.n_fft
-            metadata.append(
-                (
-                    math.log1p(center_hz) / math.log1p(config.sample_rate / 2),
-                    math.log1p(width_hz) / math.log1p(config.sample_rate / 2),
-                    start / max(1, freq_bins - 1),
-                    (end - 1) / max(1, freq_bins - 1),
-                )
+        def make_stage() -> tuple[ConformerBlock, ConformerBlock]:
+            t_blk = ConformerBlock(
+                dim=config.dim,
+                num_heads=config.num_heads,
+                ffn_mult=config.ffn_mult,
+                rope=RotaryEmbedding(head_dim, base=10_000.0),
+                dropout=config.dropout,
+                residual_scale=res_scale,
             )
-        self.register_buffer(
-            "band_metadata",
-            torch.tensor(metadata, dtype=torch.float32),
-            persistent=False,
-        )
-        self.metadata_proj = nn.Sequential(
-            nn.Linear(4, config.dim),
-            nn.SiLU(),
-            nn.Linear(config.dim, config.dim, bias=False),
-        )
-        nn.init.normal_(self.metadata_proj[-1].weight, std=0.01)
-
-        cue_hidden = 32
-        self.cue_fc1_w = nn.Parameter(
-            torch.empty(self.num_bands, self.SPATIAL_ENERGY_DIM, cue_hidden)
-        )
-        self.cue_fc1_b = nn.Parameter(torch.zeros(self.num_bands, cue_hidden))
-        self.cue_fc2_w = nn.Parameter(
-            torch.empty(self.num_bands, cue_hidden, config.dim * 2)
-        )
-        self.cue_fc2_b = nn.Parameter(torch.zeros(self.num_bands, config.dim * 2))
-        nn.init.normal_(self.cue_fc1_w, std=1.0 / math.sqrt(self.SPATIAL_ENERGY_DIM))
-        nn.init.normal_(self.cue_fc2_w, std=0.02)
-        with torch.no_grad():
-            self.cue_fc2_b[:, : config.dim].fill_(1.0)
-
-    def _local_temporal_anchor(self, frame_log_rms: torch.Tensor) -> torch.Tensor:
-        frames = frame_log_rms.shape[1]
-        win = min(self.LOCAL_ANCHOR_FRAMES, frames)
-        if win % 2 == 0:
-            win = max(1, win - 1)
-        if win <= 1:
-            return frame_log_rms.mean(dim=1, keepdim=True)
-        half = win // 2
-        padded = F.pad(frame_log_rms.transpose(1, 2), (half, half), mode="reflect")
-        return F.avg_pool1d(padded, kernel_size=win, stride=1).transpose(1, 2)
-
-    def forward_real(self, real_imag: torch.Tensor) -> torch.Tensor:
-        real_imag = real_imag.permute(0, 3, 2, 1, 4)
-        batch, frames = real_imag.shape[0], real_imag.shape[1]
-
-        first_tokens, first_power, first_spatial = self.groups[0](real_imag)
-        output = first_tokens.new_zeros(batch, frames, self.num_bands, self.dim)
-        band_power = first_power.new_zeros(batch, frames, self.num_bands)
-        spatial_all = first_spatial.new_zeros(batch, frames, self.num_bands, 3)
-
-        output.index_copy_(2, self.groups[0].band_ids, first_tokens)
-        band_power.index_copy_(2, self.groups[0].band_ids, first_power)
-        spatial_all.index_copy_(2, self.groups[0].band_ids, first_spatial)
-
-        for group in self.groups[1:]:
-            group_tokens, group_power, group_spatial = group(real_imag)
-            output.index_copy_(
-                2, group.band_ids, group_tokens.to(dtype=output.dtype)
+            f_blk = ConformerBlock(
+                dim=config.dim,
+                num_heads=config.num_heads,
+                ffn_mult=config.ffn_mult,
+                rope=LogFreqRotaryEmbedding(head_dim, band_center_hz),
+                dropout=config.dropout,
+                residual_scale=res_scale,
             )
-            band_power.index_copy_(2, group.band_ids, group_power)
-            spatial_all.index_copy_(2, group.band_ids, group_spatial)
+            return t_blk, f_blk
 
-        log_rms = 0.5 * torch.log(band_power + 1e-7)
-        feature_counts = self.band_feature_counts.to(dtype=band_power.dtype)
-        frame_power = (
-            band_power * feature_counts[None, None]
-        ).sum(dim=2, keepdim=True) / feature_counts.sum()
-        frame_log_rms = 0.5 * torch.log(frame_power + 1e-7)
-        spectral_relative = (log_rms - frame_log_rms).clamp(-10.0, 10.0) / 10.0
-        local_anchor = self._local_temporal_anchor(frame_log_rms)
-        temporal_relative = (frame_log_rms - local_anchor).clamp(-10.0, 10.0) / 10.0
-        abs_band_log_rms = (log_rms / 10.0).clamp(-1.0, 1.0)
-        abs_frame_log_rms = (frame_log_rms.expand_as(log_rms) / 10.0).clamp(-1.0, 1.0)
+        self.entry_time = nn.ModuleList()
+        self.entry_freq = nn.ModuleList()
+        for _ in range(config.entry_depth):
+            t_b, f_b = make_stage()
+            self.entry_time.append(t_b)
+            self.entry_freq.append(f_b)
 
-        cue_features = torch.cat(
-            (
-                spectral_relative.unsqueeze(-1),
-                temporal_relative.expand_as(log_rms).unsqueeze(-1),
-                abs_band_log_rms.unsqueeze(-1),
-                abs_frame_log_rms.unsqueeze(-1),
-                spatial_all,
-            ),
-            dim=-1,
+        self.time_down = nn.Conv1d(
+            config.dim, config.dim, kernel_size=config.coarse_factor, stride=config.coarse_factor
         )
-        cue_hidden = F.silu(
-            torch.einsum("btne,neh->btnh", cue_features, self.cue_fc1_w)
-            + self.cue_fc1_b[None, None]
+        self.time_up = nn.ConvTranspose1d(
+            config.dim, config.dim, kernel_size=config.coarse_factor, stride=config.coarse_factor
         )
-        # FiLM multiplicative gate + additive shift attenuates unit-normed noise-floor bands
-        cue_proj = (
-            torch.einsum("btnh,nhd->btnd", cue_hidden, self.cue_fc2_w)
-            + self.cue_fc2_b[None, None]
+        self.skip_gate = nn.Parameter(torch.full((config.dim,), 0.5))
+
+        self.bottle_time = nn.ModuleList()
+        self.bottle_freq = nn.ModuleList()
+        for _ in range(config.bottleneck_depth):
+            t_b, f_b = make_stage()
+            self.bottle_time.append(t_b)
+            self.bottle_freq.append(f_b)
+
+        self.timbre_memory = (
+            TimbreMemoryModule(config.dim, config.num_heads, config.memory_tokens)
+            if config.memory_tokens > 0
+            else None
         )
-        cue_scale, cue_shift = cue_proj.chunk(2, dim=-1)
-        cue_gate = torch.sigmoid(cue_scale).to(dtype=output.dtype)
-        metadata_tokens = self.metadata_proj(
-            self.band_metadata.to(device=output.device, dtype=output.dtype)
-        )[None, None]
-        return output * cue_gate + cue_shift.to(dtype=output.dtype) + metadata_tokens
 
+        self.exit_time = nn.ModuleList()
+        self.exit_freq = nn.ModuleList()
+        for _ in range(config.exit_depth):
+            t_b, f_b = make_stage()
+            self.exit_time.append(t_b)
+            self.exit_freq.append(f_b)
 
-class BandMaskGroup(nn.Module):
-    def __init__(
+        self.output_norm = nn.RMSNorm(config.dim)
+
+        # Frozen PupuM2D-Huge conditioning adapters
+        self.use_ssl = bool(config.use_pupum2d)
+        if self.use_ssl:
+            num_adapters = 1 + self.total_stages
+            self.ssl_adapters = nn.ModuleList(
+                CondAdapter(config.cond_in_dim, config.cond_num_layers, config.dim)
+                for _ in range(num_adapters)
+            )
+        else:
+            self.ssl_adapters = None
+
+    def compile_layers(self, mode: str = "default") -> None:
+        for grp in (
+            self.entry_time, self.entry_freq,
+            self.bottle_time, self.bottle_freq,
+            self.exit_time, self.exit_freq,
+        ):
+            for unit in grp:
+                unit.compile(mode=mode, dynamic=False)
+
+    @staticmethod
+    def _run_module(module: nn.Module, x: torch.Tensor, use_ckpt: bool) -> torch.Tensor:
+        return checkpoint(module, x, use_reentrant=False) if use_ckpt else module(x)
+
+    def _run_stage(
         self,
-        config: ModelConfig,
-        bands: Sequence[tuple[int, int]],
-        band_ids: Sequence[int],
-        band_width: int,
-    ):
-        super().__init__()
-        self.audio_channels = config.audio_channels
-        self.band_width = band_width
-        self.feature_width = band_width * self.audio_channels * 2
-        self.num_group_bands = len(band_ids)
+        x: torch.Tensor,
+        t_layer: nn.Module,
+        f_layer: nn.Module,
+        stage_idx: int,
+        should_ckpt: bool,
+    ) -> torch.Tensor:
+        b, t, k, d = x.shape
+        total_blocks = max(1, 2 * self.total_stages - 1)
+        p_t = self.drop_path * (2 * stage_idx) / total_blocks
+        p_f = self.drop_path * (2 * stage_idx + 1) / total_blocks
 
-        self.register_buffer(
-            "band_ids", torch.tensor(band_ids, dtype=torch.long), persistent=False
-        )
-        freq_indices = torch.empty(
-            self.num_group_bands, band_width, dtype=torch.long
-        )
-        for local_index, band_id in enumerate(band_ids):
-            start, end = bands[band_id]
-            freq_indices[local_index] = torch.arange(start, end, dtype=torch.long)
+        t_in = x.permute(0, 2, 1, 3).reshape(b * k, t, d)
+        t_out = self._run_module(t_layer, t_in, should_ckpt).reshape(b, k, t, d).permute(0, 2, 1, 3)
+        if self.training and p_t > 0.0:
+            keep = (torch.rand(b, 1, 1, 1, device=x.device) < (1.0 - p_t)).to(x.dtype) / (1.0 - p_t)
+            x = x + (t_out - x) * keep
+        else:
+            x = t_out
 
-        self.register_buffer(
-            "flat_freq_indices", freq_indices.reshape(-1), persistent=False
-        )
-
-        hidden_dim = config.dim
-        self.norm = nn.RMSNorm(config.dim)
-        self.fc1_weight = nn.Parameter(
-            torch.empty(self.num_group_bands, config.dim, hidden_dim)
-        )
-        self.fc1_bias = nn.Parameter(
-            torch.zeros(self.num_group_bands, hidden_dim)
-        )
-        self.fc2_weight = nn.Parameter(
-            torch.empty(self.num_group_bands, hidden_dim, self.feature_width * 2)
-        )
-        self.fc2_bias = nn.Parameter(
-            torch.zeros(self.num_group_bands, self.feature_width * 2)
-        )
-        nn.init.normal_(self.fc1_weight, std=1.0 / math.sqrt(config.dim))
-        nn.init.normal_(self.fc2_weight, std=0.25 / math.sqrt(hidden_dim))
+        f_in = x.reshape(b * t, k, d)
+        f_out = self._run_module(f_layer, f_in, should_ckpt).reshape(b, t, k, d)
+        if self.training and p_f > 0.0:
+            keep = (torch.rand(b, 1, 1, 1, device=x.device) < (1.0 - p_f)).to(x.dtype) / (1.0 - p_f)
+            x = x + (f_out - x) * keep
+        else:
+            x = f_out
+        return x
 
     def forward(
         self,
         x: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        batch, frames = x.shape[0], x.shape[1]
-        h = torch.tanh(
-            torch.einsum("btnd,ndh->btnh", self.norm(x), self.fc1_weight)
-            + self.fc1_bias[None, None]
-        )
-        device_type = h.device.type
-        no_autocast = (
-            torch.amp.autocast(device_type=device_type, enabled=False)
-            if device_type in ("cuda", "cpu")
-            else contextlib.nullcontext()
-        )
-        with no_autocast:
-            raw = (
-                torch.einsum("btnh,nhq->btnq", h.float(), self.fc2_weight.float())
-                + self.fc2_bias[None, None].float()
-            )
-            raw = F.glu(raw, dim=-1)
+        ssl_states: torch.Tensor | None = None,
+        ssl_times: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, t_fine, k, d = x.shape
+        should_ckpt = self.use_checkpoint and torch.is_grad_enabled() and x.requires_grad
+        adapter_idx = 0
+        stage_idx = 0
 
-        source = raw.reshape(
-            batch,
-            frames,
-            self.num_group_bands,
-            self.band_width,
-            self.audio_channels,
-            2,
-        ).permute(0, 4, 2, 3, 1, 5).reshape(
-            batch,
-            self.audio_channels,
-            self.num_group_bands * self.band_width,
-            frames,
-            2,
+        if self.ssl_adapters is not None and ssl_states is not None:
+            x = x + self.ssl_adapters[adapter_idx](ssl_states, x.shape[1], ssl_times, self.fine_hop_sec)
+        adapter_idx += 1
+
+        # 1. Fine-rate entry stages
+        for t_l, f_l in zip(self.entry_time, self.entry_freq):
+            x = self._run_stage(x, t_l, f_l, stage_idx, should_ckpt)
+            if self.ssl_adapters is not None and ssl_states is not None:
+                x = x + self.ssl_adapters[adapter_idx](ssl_states, x.shape[1], ssl_times, self.fine_hop_sec)
+            stage_idx += 1
+            adapter_idx += 1
+
+        fine_skip = x
+
+        # 2. Temporal downsample -> coarse-rate bottleneck
+        cf = self.coarse_factor
+        pad_t = (-t_fine) % cf
+        x_flat = x.permute(0, 2, 3, 1).reshape(b * k, d, t_fine)
+        if pad_t > 0:
+            x_flat = F.pad(x_flat, (0, pad_t), mode="replicate")
+        x_coarse = self.time_down(x_flat)  # [B*K, D, T_c]
+        t_coarse = x_coarse.shape[-1]
+        x = x_coarse.reshape(b, k, d, t_coarse).permute(0, 3, 1, 2).contiguous()
+
+        for b_idx, (t_l, f_l) in enumerate(zip(self.bottle_time, self.bottle_freq)):
+            x = self._run_stage(x, t_l, f_l, stage_idx, should_ckpt)
+            if self.timbre_memory is not None and b_idx == len(self.bottle_time) // 2 - 1:
+                x = self.timbre_memory(x)
+            if self.ssl_adapters is not None and ssl_states is not None:
+                x = x + self.ssl_adapters[adapter_idx](
+                    ssl_states, x.shape[1], ssl_times, self.coarse_hop_sec, self.coarse_offset_sec
+                )
+            stage_idx += 1
+            adapter_idx += 1
+
+        # 3. Upsample back to fine rate + residual skip
+        x_up = self.time_up(x.permute(0, 2, 3, 1).reshape(b * k, d, t_coarse))[..., :t_fine]
+        x_up = x_up.reshape(b, k, d, t_fine).permute(0, 3, 1, 2).contiguous()
+        x = x_up + fine_skip * self.skip_gate.to(dtype=x_up.dtype, device=x_up.device)
+
+        # 4. Fine-rate exit stages
+        for t_l, f_l in zip(self.exit_time, self.exit_freq):
+            x = self._run_stage(x, t_l, f_l, stage_idx, should_ckpt)
+            if self.ssl_adapters is not None and ssl_states is not None:
+                x = x + self.ssl_adapters[adapter_idx](ssl_states, x.shape[1], ssl_times, self.fine_hop_sec)
+            stage_idx += 1
+            adapter_idx += 1
+
+        return self.output_norm(x)
+
+
+# =============================================================================
+# 4. Multi-Subband SFC-CA Encoder + Stereo 2x2 Complex Deep Filter Decoder
+# =============================================================================
+
+class SFCCrossAttention(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        pos_bias_init: torch.Tensor,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.dropout = dropout
+        self.q_norm_in = nn.RMSNorm(dim)
+        self.kv_norm_in = nn.RMSNorm(dim)
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.kv_proj = nn.Linear(dim, dim * 2, bias=False)
+        self.q_norm = nn.RMSNorm(self.head_dim)
+        self.k_norm = nn.RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(dim, dim, bias=False)
+        self.pos_bias = nn.Parameter(pos_bias_init.clone())
+        std = 1.0 / math.sqrt(dim)
+        nn.init.normal_(self.q_proj.weight, std=std)
+        nn.init.normal_(self.kv_proj.weight, std=std)
+        nn.init.normal_(self.out_proj.weight, std=std)
+
+    def forward(self, query: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        r, q_len, dim = query.shape
+        kv_len = context.shape[1]
+        q = self.q_proj(self.q_norm_in(query))
+        k, v = self.kv_proj(self.kv_norm_in(context)).chunk(2, dim=-1)
+        v = v.reshape(r, kv_len, self.num_heads, self.head_dim).transpose(1, 2)
+        q = self.q_norm(q.reshape(r, q_len, self.num_heads, self.head_dim)).transpose(1, 2).to(v.dtype)
+        k = self.k_norm(k.reshape(r, kv_len, self.num_heads, self.head_dim)).transpose(1, 2).to(v.dtype)
+        bias = self.pos_bias.to(device=v.device, dtype=v.dtype).unsqueeze(0)
+        attn = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=bias, dropout_p=self.dropout if self.training else 0.0
         )
-        return source, self.flat_freq_indices
+        return self.out_proj(attn.transpose(1, 2).reshape(r, q_len, dim))
 
 
-class MaskHead(nn.Module):
+def _local_subband_rms(
+    spec_ri: torch.Tensor,
+    anchor_frames: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # spec_ri: [B, C=2, F, T, 2]
+    ri_f = spec_ri.float()
+    lr_pow = ri_f.square().sum(dim=-1)  # [B, 2, F, T]
+    frame_pow = lr_pow.mean(dim=(1, 2), keepdim=True)  # [B, 1, 1, T]
+    win = min(anchor_frames, frame_pow.shape[-1])
+    if win % 2 == 0:
+        win = max(1, win - 1)
+    if win > 1:
+        half = win // 2
+        local_pow = F.avg_pool1d(
+            F.pad(frame_pow.squeeze(1), (half, half), mode="reflect"),
+            kernel_size=win,
+            stride=1,
+        ).unsqueeze(1)
+    else:
+        local_pow = frame_pow
+    local_rms = local_pow.clamp_min(1e-8).sqrt().clamp_min(1e-4).detach()
+    return local_rms, lr_pow
+
+
+class SingleSubbandSFCEncoder(nn.Module):
+    """Per-subband spatial-complex conv stem + SFC-CA compression + sub-frame packing
+    down to the shared backbone rate T_low (preserving all fine-rate phase frames!).
+    """
+
     def __init__(
         self,
         config: ModelConfig,
-        bands: Sequence[tuple[int, int]],
+        hop: int,
+        b0: int,
+        b1: int,
+        num_bands: int,
+        pack_factor: int,
+        pos_bias_init: torch.Tensor,
     ):
         super().__init__()
-        self.audio_channels = config.audio_channels
-        self.freq_bins = config.n_fft // 2 + 1
+        self.freq_bins = b1 - b0
+        self.num_bands = num_bands
+        self.sfc_dim = config.sfc_dim
+        self.pack_factor = pack_factor
+        self.chunk_rows = config.sfc_chunk_rows
+        self.use_checkpoint = config.use_checkpoint
+        self.anchor_frames = max(1, int(round(2.0 * config.sample_rate / hop)))
 
-        grouped_ids: dict[int, list[int]] = {}
-        for band_id, (start, end) in enumerate(bands):
-            grouped_ids.setdefault(end - start, []).append(band_id)
-        self.groups = nn.ModuleList(
-            BandMaskGroup(config, bands, ids, band_width)
-            for band_width, ids in sorted(grouped_ids.items())
+        # Input channels: L_r, L_i, R_r, R_i (4) + log_mag_L, log_mag_R (2) + M/S log ratio (1) + IPD cos/sin (2) = 9
+        self.conv_stem = nn.Sequential(
+            nn.Conv2d(9, config.sfc_dim, kernel_size=3, padding=1),
+            nn.SiLU(),
+            nn.Conv2d(config.sfc_dim, config.sfc_dim, kernel_size=3, padding=1),
         )
-
-        mask_bias = torch.zeros(1, 1, 1, 1, 2, dtype=torch.float32)
-        mask_bias[0, 0, 0, 0, 0] = 0.5
-        self.register_buffer("mask_bias", mask_bias, persistent=False)
-
-    def forward_real(self, x: torch.Tensor) -> torch.Tensor:
-        batch, frames = x.shape[0], x.shape[1]
-        first_src, first_idx = self.groups[0](x.index_select(2, self.groups[0].band_ids))
-        output = first_src.new_zeros(
-            batch,
-            self.audio_channels,
-            self.freq_bins,
-            frames,
-            2,
-            dtype=torch.float32,
+        self.stem_norm = nn.RMSNorm(config.sfc_dim)
+        self.bin_pos = nn.Parameter(torch.zeros(1, 1, self.freq_bins, config.sfc_dim))
+        self.band_queries = nn.Parameter(torch.randn(1, num_bands, config.sfc_dim) * 0.02)
+        self.cross_attn = SFCCrossAttention(
+            config.sfc_dim, config.sfc_heads, pos_bias_init, dropout=config.dropout
         )
-        output.index_copy_(2, first_idx, first_src.float())
+        self.ffn_norm = nn.RMSNorm(config.sfc_dim)
+        self.ffn = SwiGLUFFN(config.sfc_dim, ffn_mult=config.sfc_ffn_mult, dropout=config.dropout)
+        self.out_norm = nn.RMSNorm(config.sfc_dim)
+        self.pack_proj = nn.Linear(config.sfc_dim * pack_factor, config.dim, bias=False)
+        nn.init.normal_(self.pack_proj.weight, std=1.0 / math.sqrt(config.sfc_dim * pack_factor))
 
-        for group in self.groups[1:]:
-            source, flat_indices = group(x.index_select(2, group.band_ids))
-            output.index_copy_(2, flat_indices, source.float())
+    def _encode_chunk(self, stem_chunk: torch.Tensor, band_q: torch.Tensor) -> torch.Tensor:
+        q = band_q.expand(stem_chunk.shape[0], -1, -1)
+        h = q + self.cross_attn(q, stem_chunk)
+        h = h + self.ffn(self.ffn_norm(h))
+        return self.out_norm(h)
 
-        return (output + self.mask_bias).contiguous()
+    def forward(
+        self,
+        spec_c64: torch.Tensor,
+        target_t_low: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # spec_c64: [B, 2, F_b, T_b]
+        spec_ri = torch.view_as_real(spec_c64)  # [B, 2, F_b, T_b, 2]
+        b, _, f_b, t_b, _ = spec_ri.shape
+        norm_rms, lr_pow = _local_subband_rms(spec_ri, self.anchor_frames)
+        norm_pow = norm_rms.square().clamp_min(1e-8)
 
-class ChannelRMSNorm(nn.Module):
-    def __init__(self, channels: int):
+        ri_f = spec_ri.float()
+        ri_norm = (ri_f / norm_rms.unsqueeze(-1)).clamp(-100.0, 100.0)
+        ri_flat = ri_norm.permute(0, 1, 4, 2, 3).reshape(b, 4, f_b, t_b)
+        rel_log_mag = (0.5 * torch.log(lr_pow / norm_pow + 1e-6)).clamp(-10.0, 6.0) / 6.0
+
+        # Explicit stereo spatial features: gain-invariant M/S log-power ratio + IPD
+        # (computed from norm_rms-normalized STFT so eps floors scale with local loudness)
+        lr_r, lr_i = ri_norm[:, 0, ..., 0], ri_norm[:, 0, ..., 1]
+        rr_r, rr_i = ri_norm[:, 1, ..., 0], ri_norm[:, 1, ..., 1]
+        mid_p = 0.25 * ((lr_r + rr_r).square() + (lr_i + rr_i).square())
+        side_p = 0.25 * ((lr_r - rr_r).square() + (lr_i - rr_i).square())
+        ms_ratio = (0.5 * torch.log((mid_p + 1e-7) / (side_p + 1e-7))).clamp(-8.0, 8.0) / 8.0
+        cross_r = lr_r * rr_r + lr_i * rr_i
+        cross_i = lr_i * rr_r - lr_r * rr_i
+        norm_pow_l = lr_r.square() + lr_i.square()
+        norm_pow_r = rr_r.square() + rr_i.square()
+        cross_den = (norm_pow_l * norm_pow_r).clamp_min(0.0).sqrt() + 1e-7
+        ipd_cos = (cross_r / cross_den).clamp(-1.0, 1.0)
+        ipd_sin = (cross_i / cross_den).clamp(-1.0, 1.0)
+
+        conv_in = torch.cat(
+            (ri_flat, rel_log_mag, ms_ratio.unsqueeze(1), ipd_cos.unsqueeze(1), ipd_sin.unsqueeze(1)),
+            dim=1,
+        )
+        conv_out = self.conv_stem(conv_in)
+        stem = (
+            self.stem_norm(conv_out.permute(0, 3, 2, 1)).to(dtype=conv_out.dtype)
+            + self.bin_pos.to(device=conv_out.device, dtype=conv_out.dtype)
+        )  # [B, T_b, F_b, sfc_dim]
+
+        flat_stem = stem.reshape(b * t_b, f_b, self.sfc_dim)
+        band_q = self.band_queries.to(dtype=flat_stem.dtype, device=flat_stem.device)
+        should_ckpt = self.use_checkpoint and torch.is_grad_enabled() and flat_stem.requires_grad
+
+        outs: list[torch.Tensor] = []
+        for start in range(0, flat_stem.shape[0], self.chunk_rows):
+            chunk = flat_stem[start : start + self.chunk_rows]
+            outs.append(
+                checkpoint(self._encode_chunk, chunk, band_q, use_reentrant=False)
+                if should_ckpt
+                else self._encode_chunk(chunk, band_q)
+            )
+        tokens_fine = torch.cat(outs, dim=0).reshape(b, t_b, self.num_bands, self.sfc_dim)
+
+        # Pack pack_factor sub-frames cleanly into T_low without losing fine-rate information
+        pf = self.pack_factor
+        needed = target_t_low * pf
+        if t_b < needed:
+            pad_f = needed - t_b
+            tokens_fine = F.pad(
+                tokens_fine.permute(0, 2, 3, 1).reshape(b * self.num_bands, self.sfc_dim, t_b),
+                (0, pad_f),
+                mode="replicate",
+            ).reshape(b, self.num_bands, self.sfc_dim, needed).permute(0, 3, 1, 2)
+        elif t_b > needed:
+            tokens_fine = tokens_fine[:, :needed]
+
+        tokens_packed = tokens_fine.reshape(b, target_t_low, pf, self.num_bands, self.sfc_dim)
+        tokens_packed = tokens_packed.permute(0, 1, 3, 2, 4).reshape(
+            b, target_t_low, self.num_bands, pf * self.sfc_dim
+        )
+        tokens_low = self.pack_proj(tokens_packed)  # [B, T_low, num_bands, dim]
+        return tokens_low, stem
+
+
+def apply_stereo_cdf(
+    input_spec: torch.Tensor,
+    coeffs: torch.Tensor,
+    cdf_f: int,
+    cdf_t: int,
+) -> torch.Tensor:
+    """Apply predicted 2x2 stereo complex deep filter (cDF) per stem in fp32 complex64.
+    input_spec: [B, 2, F, T] complex64
+    coeffs:     [B, S, F, T, cdf_f*cdf_t, 4, 2] float32  (4 = [LL, LR, RL, RR], 2 = [re, im])
+    returns:    [B, S, 2, F, T] complex64
+    """
+    b, _, f_b, t_b = input_spec.shape
+    num_stems = coeffs.shape[1]
+    pf = cdf_f // 2
+    pt = cdf_t // 2
+    # Pad complex input once: [B, 2, F + 2*pf, T + 2*pt]
+    x_pad = F.pad(input_spec.to(torch.complex64), (pt, pt, pf, pf))
+    xl_pad = x_pad[:, 0]  # [B, Fp, Tp]
+    xr_pad = x_pad[:, 1]
+
+    out_l = input_spec.new_zeros((b, num_stems, f_b, t_b), dtype=torch.complex64)
+    out_r = input_spec.new_zeros((b, num_stems, f_b, t_b), dtype=torch.complex64)
+
+    tap_idx = 0
+    for df in range(cdf_f):
+        for dt in range(cdf_t):
+            sl = xl_pad[:, df : df + f_b, dt : dt + t_b].unsqueeze(1)  # [B, 1, F, T]
+            sr = xr_pad[:, df : df + f_b, dt : dt + t_b].unsqueeze(1)
+            h_tap = torch.view_as_complex(coeffs[..., tap_idx, :, :].float().contiguous())  # [B, S, F, T, 4]
+            out_l = out_l + h_tap[..., 0] * sl + h_tap[..., 1] * sr
+            out_r = out_r + h_tap[..., 2] * sl + h_tap[..., 3] * sr
+            tap_idx += 1
+
+    return torch.stack((out_l, out_r), dim=2)
+
+
+class SingleSubbandCDFDecoder(nn.Module):
+    """Unpacks backbone tokens back to native subband rate T_b, cross-attends per-bin
+    fine-rate stem features over refined bands, and outputs a 2x2 stereo complex deep
+    filter (cDF) per stem. Center tap initialized to identity 0.5*I for vocals (and
+    split evenly for auxiliary stems), off-taps initialized to 0.
+    """
+
+    def __init__(
+        self,
+        config: ModelConfig,
+        b0: int,
+        b1: int,
+        num_bands: int,
+        pack_factor: int,
+        dec_pos_bias_init: torch.Tensor,
+    ):
         super().__init__()
-        self.norm = nn.RMSNorm(channels)
+        self.freq_bins = b1 - b0
+        self.num_bands = num_bands
+        self.sfc_dim = config.sfc_dim
+        self.pack_factor = pack_factor
+        self.chunk_rows = config.sfc_chunk_rows
+        self.use_checkpoint = config.use_checkpoint
+        self.cdf_f = config.cdf_f
+        self.cdf_t = config.cdf_t
+        self.num_stems = config.num_stems
+        self.num_taps = config.cdf_f * config.cdf_t
+
+        self.unpack_proj = nn.Linear(config.dim, config.sfc_dim * pack_factor, bias=False)
+        nn.init.normal_(self.unpack_proj.weight, std=1.0 / math.sqrt(config.dim))
+
+        self.bin_queries = nn.Parameter(
+            torch.randn(1, self.freq_bins, config.sfc_dim) * 0.02
+        )
+        self.cross_attn = SFCCrossAttention(
+            config.sfc_dim, config.sfc_heads, dec_pos_bias_init, dropout=config.dropout
+        )
+        self.ffn_norm = nn.RMSNorm(config.sfc_dim)
+        self.ffn = SwiGLUFFN(config.sfc_dim, ffn_mult=config.sfc_ffn_mult, dropout=config.dropout)
+        self.out_norm = nn.RMSNorm(config.sfc_dim)
+
+        out_dim = self.num_stems * self.num_taps * 4 * 2
+        self.cdf_out = nn.Linear(config.sfc_dim, out_dim, bias=True)
+        nn.init.normal_(self.cdf_out.weight, std=0.01)
+        with torch.no_grad():
+            bias = self.cdf_out.bias.view(self.num_stems, self.num_taps, 4, 2)
+            bias.zero_()
+            center_tap = (self.cdf_f // 2) * self.cdf_t + (self.cdf_t // 2)
+            init_gain = 1.0 / float(self.num_stems)
+            # Center tap identity: LL = init_gain + 0j, RR = init_gain + 0j
+            bias[:, center_tap, 0, 0] = init_gain
+            bias[:, center_tap, 3, 0] = init_gain
+
+    def _decode_chunk(
+        self,
+        stem_chunk: torch.Tensor,
+        band_chunk: torch.Tensor,
+        bin_q: torch.Tensor,
+    ) -> torch.Tensor:
+        q = stem_chunk + bin_q
+        h = q + self.cross_attn(q, band_chunk)
+        h = h + self.ffn(self.ffn_norm(h))
+        return self.cdf_out(self.out_norm(h))
+
+    def forward(
+        self,
+        band_tokens_low: torch.Tensor,
+        stem_feats: torch.Tensor,
+        input_subband_spec: torch.Tensor,
+    ) -> torch.Tensor:
+        # band_tokens_low: [B, T_low, K_b, D], stem_feats: [B, T_b, F_b, sfc_dim]
+        b, t_low, k_b, _ = band_tokens_low.shape
+        t_b = stem_feats.shape[1]
+        pf = self.pack_factor
+
+        unpacked = self.unpack_proj(band_tokens_low)  # [B, T_low, K_b, pf*sfc_dim]
+        unpacked = unpacked.reshape(b, t_low, k_b, pf, self.sfc_dim)
+        unpacked = unpacked.permute(0, 1, 3, 2, 4).reshape(b, t_low * pf, k_b, self.sfc_dim)
+        band_fine = unpacked[:, :t_b].contiguous()
+
+        flat_bands = band_fine.reshape(b * t_b, k_b, self.sfc_dim)
+        flat_stem = stem_feats.reshape(b * t_b, self.freq_bins, self.sfc_dim)
+        bin_q = self.bin_queries.to(dtype=flat_stem.dtype, device=flat_stem.device)
+        should_ckpt = (
+            self.use_checkpoint
+            and torch.is_grad_enabled()
+            and (flat_bands.requires_grad or flat_stem.requires_grad)
+        )
+
+        outs: list[torch.Tensor] = []
+        for start in range(0, flat_stem.shape[0], self.chunk_rows):
+            s_c = flat_stem[start : start + self.chunk_rows]
+            b_c = flat_bands[start : start + self.chunk_rows]
+            outs.append(
+                checkpoint(self._decode_chunk, s_c, b_c, bin_q, use_reentrant=False)
+                if should_ckpt
+                else self._decode_chunk(s_c, b_c, bin_q)
+            )
+        raw = torch.cat(outs, dim=0)
+        if should_ckpt:
+            def _run_cdf(spec_in: torch.Tensor, raw_in: torch.Tensor) -> torch.Tensor:
+                c = (
+                    raw_in.reshape(b, t_b, self.freq_bins, self.num_stems, self.num_taps, 4, 2)
+                    .permute(0, 3, 2, 1, 4, 5, 6)
+                )
+                return apply_stereo_cdf(spec_in, c, self.cdf_f, self.cdf_t)
+
+            return checkpoint(_run_cdf, input_subband_spec, raw, use_reentrant=False)
+        coeffs = (
+            raw.reshape(b, t_b, self.freq_bins, self.num_stems, self.num_taps, 4, 2)
+            .permute(0, 3, 2, 1, 4, 5, 6)
+        )
+        return apply_stereo_cdf(input_subband_spec, coeffs, self.cdf_f, self.cdf_t)
+
+
+# =============================================================================
+# 5. Frozen PupuM2D-Huge Foundation Encoder (Auto-Download from Hugging Face)
+# =============================================================================
+
+PUPUM2D_DEFAULT_REPO = "spellbrush/PupuM2D"
+PUPUM2D_DEFAULT_SUBDIR = "pupum2dV2_25hz_huge"
+PUPUM2D_DEFAULT_CKPT_REL = (
+    "pupum2dV2_25hz_huge/checkpoint/step-0500000_loss-0.236214/model.safetensors"
+)
+PUPUM2D_MEAN = -4.09
+PUPUM2D_STD = 2.02
+
+
+def _find_local_pupum2d(base_dir: str) -> tuple[str | None, str | None]:
+    p = Path(base_dir)
+    if p.is_file() and p.suffix == ".safetensors":
+        args_cand = p.parent / "args.json"
+        if not args_cand.is_file():
+            args_cand = p.parent.parent / "args.json"
+        if not args_cand.is_file():
+            args_cand = p.parent.parent.parent / "args.json"
+        return str(p), (str(args_cand) if args_cand.is_file() else None)
+    if not p.is_dir():
+        return None, None
+    args_files = sorted(p.rglob("args.json"))
+    ckpt_files = sorted(p.rglob("*.safetensors"), key=lambda x: x.stat().st_mtime, reverse=True)
+    return (
+        str(ckpt_files[0]) if ckpt_files else None,
+        str(args_files[0]) if args_files else None,
+    )
+
+
+def resolve_pupum2d_files(
+    repo_id: str = PUPUM2D_DEFAULT_REPO,
+    subdir: str = PUPUM2D_DEFAULT_SUBDIR,
+    local_dir: str = "pretrained/PupuM2D",
+) -> tuple[str, str | None]:
+    """Locate PupuM2D weights locally or automatically download from Hugging Face."""
+    local_subdir = Path(local_dir) / subdir
+    ckpt_path, args_path = _find_local_pupum2d(str(local_subdir))
+    if ckpt_path is not None and args_path is not None:
+        return ckpt_path, args_path
+    # Also check directly if local_dir itself already points to the folder or file
+    ckpt_direct, args_direct = _find_local_pupum2d(local_dir)
+    if ckpt_direct is not None and (args_direct is not None or Path(local_dir).is_file()):
+        return ckpt_direct, args_direct
+
+    try:
+        from huggingface_hub import hf_hub_download, list_repo_files
+    except ImportError as exc:
+        raise ImportError(
+            "huggingface_hub is required to auto-download PupuM2D-Huge. "
+            "Install with: pip install huggingface_hub safetensors timm>=1.0"
+        ) from exc
+
+    os.makedirs(local_dir, exist_ok=True)
+    target_files = [f"{subdir}/args.json", PUPUM2D_DEFAULT_CKPT_REL]
+    if subdir != PUPUM2D_DEFAULT_SUBDIR:
+        target_files = []
+
+    downloaded: dict[str, str] = {}
+    if target_files:
+        try:
+            print(f"Downloading PupuM2D-Huge from Hugging Face ({repo_id}) into {local_dir}...")
+            for rel in target_files:
+                downloaded[Path(rel).name] = hf_hub_download(
+                    repo_id=repo_id, filename=rel, local_dir=local_dir
+                )
+        except Exception as err:
+            print(f"Direct HF path lookup fell back to repo listing ({err}).")
+            downloaded.clear()
+
+    if "model.safetensors" not in downloaded:
+        print(f"Listing files in {repo_id} to locate {subdir}...")
+        all_files = list_repo_files(repo_id=repo_id)
+        sub_l = subdir.lower()
+        args_cands = [f for f in all_files if f.lower().endswith("/args.json") and sub_l in f.lower()]
+        ckpt_cands = sorted(
+            [f for f in all_files if f.lower().endswith(".safetensors") and sub_l in f.lower()]
+        )
+        if not ckpt_cands:
+            raise FileNotFoundError(
+                f"Could not find any .safetensors matching {subdir!r} in Hugging Face repo {repo_id!r}."
+            )
+        chosen_ckpt = ckpt_cands[-1]
+        downloaded["model.safetensors"] = hf_hub_download(
+            repo_id=repo_id, filename=chosen_ckpt, local_dir=local_dir
+        )
+        if args_cands:
+            downloaded["args.json"] = hf_hub_download(
+                repo_id=repo_id, filename=args_cands[0], local_dir=local_dir
+            )
+
+    return downloaded["model.safetensors"], downloaded.get("args.json")
+
+
+def _extract_pupum2d_branch_state(
+    raw_sd: dict[str, torch.Tensor],
+    branch: str = "student",
+) -> dict[str, torch.Tensor]:
+    """Filter PupuM2D checkpoint to student (context) or teacher (EMA target) encoder
+    and strip branch prefixes cleanly.
+    """
+    if branch == "teacher":
+        prefixes = ("target_encoder.", "teacher.", "ema_encoder.", "encoder.", "backbone.")
+    else:
+        prefixes = ("context_encoder.", "student.", "encoder.", "backbone.")
+
+    for pref in prefixes:
+        matched = {k[len(pref):]: v for k, v in raw_sd.items() if k.startswith(pref)}
+        if matched and any("blocks." in k or "layers." in k for k in matched):
+            # Drop trailing predictor keys if nested inside same prefix
+            out = {k: v for k, v in matched.items() if not k.startswith("predictor.")}
+            # Include shared top-level patch_embed.* weights (PupuM2D stores them outside student./teacher.)
+            for k, v in raw_sd.items():
+                if k.startswith("patch_embed.") and k not in out:
+                    out[k] = v
+            return out
+
+    # Fallback: bare ViT keys (strip module. if present)
+    cleaned = {k.replace("module.", "", 1): v for k, v in raw_sd.items()}
+    return {
+        k: v for k, v in cleaned.items()
+        if not k.startswith(("predictor.", "target_encoder.", "decoder."))
+    }
+
+
+class _PupuM2DPatchEmbed(nn.Module):
+    def __init__(
+        self,
+        patch_size: tuple[int, int],
+        embed_dim: int,
+        use_norm: bool = False,
+        norm_eps: float = 1e-6,
+    ):
+        super().__init__()
+        self.proj = nn.Conv2d(1, embed_dim, kernel_size=patch_size, stride=patch_size)
+        self.norm_layer = nn.LayerNorm(embed_dim, eps=norm_eps) if use_norm else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.norm(x.transpose(1, 2)).transpose(1, 2)
+        # x: [B, 1, T, F] -> time-major tokens [B, T_p, F_p, D]
+        out = self.proj(x).permute(0, 2, 3, 1).contiguous()  # [B, T_p, F_p, D]
+        return self.norm_layer(out)
 
 
-class ResidualDilatedBlock(nn.Module):
-    def __init__(self, width: int, dilation: int):
+class PupuM2DFeatureExtractor(nn.Module):
+    """Frozen frequency-aware PupuM2D encoder matching Stem Fission (arXiv:2612.27694):
+    - 44.1 kHz stereo -> mono -> 24 kHz -> 1024 FFT / 240 hop / 128 mels (0..12 kHz)
+    - log(clamp_min(1e-5)), normalized with mean=-4.09, std=2.02
+    - 4x16 patches -> 25 Hz x 8 freq bands (time-major)
+    - All depth+1 (33 for Huge) hidden states, channel-pooled (1280 -> 128),
+      concatenated across 8 bands (1024 ch), non-affine LayerNorm
+    - Runs outside separator state_dict()/EMA/optimizer in bf16 on CUDA
+    """
+
+    def __init__(
+        self,
+        source_sr: int = 44_100,
+        embed_dim: int = 1280,
+        depth: int = 32,
+        num_heads: int = 16,
+        mlp_ratio: float = 4.0,
+        n_mels: int = 128,
+        patch_size: tuple[int, int] = (4, 16),
+        sample_rate_in: int = 24_000,
+        n_fft: int = 1024,
+        hop_length: int = 240,
+        f_min: float = 0.0,
+        f_max: float = 12_000.0,
+        pool_channels: int = 128,
+        qk_norm: bool = False,
+        swiglu_mlp: bool = True,
+        patch_norm: bool = False,
+        norm_eps: float = 1e-6,
+    ):
         super().__init__()
-        self.norm = ChannelRMSNorm(width)
-        self.conv = nn.Conv1d(
-            width, width, kernel_size=3, padding=dilation, dilation=dilation
-        )
-        self.proj = nn.Conv1d(width, width, kernel_size=1)
-        self.act = nn.GELU()
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.proj(self.act(self.conv(self.norm(x))))
-
-
-class TimeBranch(nn.Module):
-    LOCAL_RMS_HOPS = 173  # ~2.0s local RMS window (consistent across sliding chunks)
-
-    def __init__(self, config: ModelConfig):
-        super().__init__()
-        if config.hop_length % 64 != 0:
+        self.source_sr = source_sr
+        self.target_sr = sample_rate_in
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        self.n_mels = n_mels
+        self.patch_t, self.patch_f = patch_size
+        self.freq_bands = n_mels // self.patch_f
+        self.embed_dim = embed_dim
+        self.depth = depth
+        self.pool_channels = pool_channels
+        if embed_dim % pool_channels != 0:
             raise ValueError(
-                f"TimeBranch requires hop_length divisible by 64, got {config.hop_length}."
+                f"PupuM2D embed_dim ({embed_dim}) must be divisible by pool_channels ({pool_channels})."
             )
-        self.hop_length = config.hop_length
-        width = config.time_branch_width
-        channels = config.audio_channels
-        stride3 = config.hop_length // 64
-        self.entry = nn.Sequential(
-            nn.Conv1d(channels, width, kernel_size=17, stride=8, padding=8),
-            nn.GELU(),
-            nn.Conv1d(width, width * 2, kernel_size=17, stride=8, padding=8),
-            nn.GELU(),
-            nn.Conv1d(width * 2, width * 4, kernel_size=17, stride=stride3, padding=8),
-            nn.GELU(),
-        )
-        self.body = nn.Sequential(
-            ResidualDilatedBlock(width * 4, dilation=1),
-            ResidualDilatedBlock(width * 4, dilation=2),
-            ResidualDilatedBlock(width * 4, dilation=4),
-        )
-        self.out_norm = nn.RMSNorm(width * 4)
-        self.proj = nn.Linear(width * 4, config.dim)
-        self.token_norm = nn.RMSNorm(config.dim)
-        nn.init.normal_(self.proj.weight, std=1.0 / math.sqrt(width * 4))
-        nn.init.zeros_(self.proj.bias)
-        self.gate = nn.Parameter(torch.full((config.dim,), 0.1))
+        self.pool_group = embed_dim // pool_channels
 
-    def _local_normalize(self, waveform: torch.Tensor) -> torch.Tensor:
-        wave_f = waveform.float()
-        sample_pow = wave_f.square().mean(dim=1, keepdim=True)
-        pad_hop = (-sample_pow.shape[-1]) % self.hop_length
-        if pad_hop:
-            sample_pow = F.pad(sample_pow, (0, pad_hop), mode="replicate")
-        hop_pow = sample_pow.reshape(
-            waveform.shape[0], 1, -1, self.hop_length
-        ).mean(dim=-1)
-        win = min(self.LOCAL_RMS_HOPS, hop_pow.shape[-1])
-        if win % 2 == 0:
-            win = max(1, win - 1)
-        if win > 1:
-            half = win // 2
-            local_pow = F.avg_pool1d(
-                F.pad(hop_pow, (half, half), mode="reflect"),
-                kernel_size=win,
-                stride=1,
+        self.resampler = (
+            torchaudio.transforms.Resample(source_sr, sample_rate_in)
+            if source_sr != sample_rate_in
+            else nn.Identity()
+        )
+        self.mel_spec = torchaudio.transforms.MelSpectrogram(
+            sample_rate=sample_rate_in,
+            n_fft=n_fft,
+            win_length=n_fft,
+            hop_length=hop_length,
+            f_min=f_min,
+            f_max=f_max,
+            n_mels=n_mels,
+            center=True,
+            power=2.0,
+        )
+
+        try:
+            from timm.layers import create_rope_embed
+            from timm.models.eva import EvaBlock
+        except ImportError as exc:
+            raise ImportError(
+                "timm>=1.0 is required for PupuM2D-Huge (EvaBlock + RoPE). "
+                "Install with: pip install 'timm>=1.0' safetensors huggingface_hub"
+            ) from exc
+
+        self.patch_embed = _PupuM2DPatchEmbed(
+            patch_size, embed_dim, use_norm=patch_norm, norm_eps=norm_eps
+        )
+        self.num_heads = num_heads
+        self._create_rope_embed = create_rope_embed
+        self._rope_cache: dict[tuple[int, int, torch.device], torch.Tensor | tuple] = {}
+
+        import inspect
+        from functools import partial
+        norm_layer = partial(nn.LayerNorm, eps=norm_eps)
+        eva_sig = inspect.signature(EvaBlock.__init__).parameters
+        extra_blk_kw: dict = {}
+        if "attn_type" in eva_sig:
+            extra_blk_kw["attn_type"] = "rope"
+        if "num_prefix_tokens" in eva_sig:
+            extra_blk_kw["num_prefix_tokens"] = 0
+        self.blocks = nn.ModuleList(
+            EvaBlock(
+                dim=embed_dim,
+                num_heads=num_heads,
+                qkv_bias=True,
+                qk_norm=qk_norm,
+                mlp_ratio=mlp_ratio,
+                swiglu_mlp=swiglu_mlp,
+                norm_layer=norm_layer,
+                proj_drop=0.0,
+                attn_drop=0.0,
+                drop_path=0.0,
+                **extra_blk_kw,
             )
+            for _ in range(depth)
+        )
+        for blk in self.blocks:
+            if hasattr(blk, "attn") and hasattr(blk.attn, "num_prefix_tokens"):
+                blk.attn.num_prefix_tokens = 0
+        self.encoder_dtype = torch.float32
+
+    def _get_rope(self, t_p: int, f_p: int, device: torch.device):
+        key = (t_p, f_p, device)
+        cached = self._rope_cache.get(key)
+        if cached is not None:
+            return cached
+        rope_mod = self._create_rope_embed(
+            rope_type="cat",
+            dim=self.embed_dim,
+            num_heads=self.num_heads,
+            feat_shape=(t_p, f_p),
+            in_pixels=False,
+            temperature=10_000.0,
+        )
+        rope_val = (
+            rope_mod.to(device=device).get_embed()
+            if hasattr(rope_mod, "get_embed")
+            else rope_mod.to(device=device)
+        )
+        if len(self._rope_cache) > 8:
+            self._rope_cache.clear()
+        self._rope_cache[key] = rope_val
+        return rope_val
+
+    def _pool_state(self, h: torch.Tensor, b: int, t_p: int) -> torch.Tensor:
+        # h: [B, T_p * F_p, D] -> [B, T_p, F_p * pool_channels] (non-affine LayerNorm)
+        s = h.reshape(b, t_p, self.freq_bands, self.pool_channels, self.pool_group).mean(dim=-1)
+        s = s.reshape(b, t_p, self.freq_bands * self.pool_channels).float()
+        return F.layer_norm(s, (s.shape[-1],))
+
+    @torch.compiler.disable
+    @torch.no_grad()
+    def extract_hidden_states(
+        self, stereo_audio: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """stereo_audio: [B, 2, L] @ 44.1 kHz
+        returns (states [B, depth+1, T_p, 8*pool_channels], patch_times_sec [T_p]).
+        """
+        enc_dev = self.patch_embed.proj.weight.device
+        mono = stereo_audio.float().mean(dim=1).to(enc_dev)
+        mono_24k = self.resampler(mono)
+        # Keep mel extraction strictly in fp32
+        with torch.amp.autocast(device_type=enc_dev.type, enabled=False) if enc_dev.type in ("cuda", "cpu") else contextlib.nullcontext():
+            mel = self.mel_spec(mono_24k.float())  # [B, 128, T_mel]
+            log_mel = torch.log(mel.clamp_min(1e-5))
+            log_mel = (log_mel - PUPUM2D_MEAN) / PUPUM2D_STD
+
+        x = log_mel.transpose(1, 2)  # [B, T_mel, 128]
+        pad_t = (-x.shape[1]) % self.patch_t
+        if pad_t > 0:
+            x = F.pad(x, (0, 0, 0, pad_t), mode="replicate")
+        x = x.unsqueeze(1).to(dtype=self.encoder_dtype)  # [B, 1, T_pad, 128]
+
+        b = x.shape[0]
+        tokens_2d = self.patch_embed(x)  # [B, T_p, F_p=8, D]
+        t_p, f_p = tokens_2d.shape[1], tokens_2d.shape[2]
+        h = tokens_2d.reshape(b, t_p * f_p, self.embed_dim)
+        rope = self._get_rope(t_p, f_p, enc_dev)
+
+        states = [self._pool_state(h, b, t_p)]
+        for blk in self.blocks:
+            h = blk(h, rope=rope)
+            states.append(self._pool_state(h, b, t_p))
+
+        stacked = torch.stack(states, dim=1)  # [B, depth+1, T_p, 8*pool_channels]
+        patch_times = (
+            torch.arange(t_p, device=enc_dev, dtype=torch.float32) * self.patch_t
+            + 0.5 * (self.patch_t - 1)
+        ) * (float(self.hop_length) / float(self.target_sr))
+        return stacked, patch_times
+
+
+def _load_json_lenient(path: str) -> dict:
+    """Parse JSON or JSONC (handles UTF-8 BOM, // or /* */ comments, and trailing commas)."""
+    import json
+    with open(path, "r", encoding="utf-8-sig") as f:
+        raw = f.read()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        cleaned = re.sub(
+            r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*.*?\*/',
+            lambda m: m.group(1) if m.group(1) is not None else "",
+            raw,
+            flags=re.DOTALL,
+        )
+        cleaned = re.sub(
+            r'("(?:\\.|[^"\\])*")|,\s*(?=[}\]])',
+            lambda m: m.group(1) if m.group(1) is not None else "",
+            cleaned,
+        )
+        return json.loads(cleaned)
+
+
+def load_frozen_pupum2d(
+    config: ModelConfig,
+    default_device: torch.device,
+) -> PupuM2DFeatureExtractor:
+    """Download (if missing), instantiate, load, and freeze PupuM2D-Huge from Hugging Face."""
+    try:
+        from safetensors.torch import load_file as safe_load_file
+    except ImportError as exc:
+        raise ImportError(
+            "safetensors is required to load PupuM2D-Huge. "
+            "Install with: pip install safetensors huggingface_hub 'timm>=1.0'"
+        ) from exc
+
+    ckpt_path, args_path = resolve_pupum2d_files(
+        repo_id=config.pupum2d_repo,
+        subdir=config.pupum2d_subdir,
+        local_dir=config.pupum2d_dir,
+    )
+    meta: dict = {}
+    if args_path and os.path.isfile(args_path):
+        meta = _load_json_lenient(args_path)
+
+    raw_sd = safe_load_file(ckpt_path, device="cpu")
+    sd = _extract_pupum2d_branch_state(raw_sd, branch=config.pupum2d_branch)
+
+    # Infer architecture safely from args.json (flat or nested) with Table I Huge defaults
+    model_meta = meta
+    for sub_k in ("model", "model_args", "encoder", "config"):
+        if isinstance(meta.get(sub_k), dict):
+            model_meta = {**meta, **meta[sub_k]}
+            break
+
+    embed_dim = int(model_meta.get("embed_dim", model_meta.get("dim", 1280)))
+    depth = int(model_meta.get("depth", model_meta.get("num_layers", 32)))
+    num_heads = int(model_meta.get("num_heads", model_meta.get("heads", 16)))
+    n_mels = int(model_meta.get("n_mels", model_meta.get("num_mels", 128)))
+    ps_raw = model_meta.get("patch_size", [4, 16])
+    patch_size = (int(ps_raw[0]), int(ps_raw[1])) if isinstance(ps_raw, (list, tuple)) else (4, 16)
+    if "mlp_dim" in model_meta:
+        mlp_ratio = float(model_meta["mlp_dim"]) / float(embed_dim)
+    else:
+        mlp_ratio = float(model_meta.get("mlp_ratio", 4.0))
+
+    fc1_w0 = sd.get("blocks.0.mlp.fc1.weight")
+    fc2_w0 = sd.get("blocks.0.mlp.fc2.weight")
+    if fc2_w0 is not None and fc2_w0.ndim == 2:
+        mlp_ratio = float(fc2_w0.shape[1]) / float(embed_dim)
+
+    # Infer qk_norm and fused/split SwiGLU from actual checkpoint keys & shapes
+    # (released args.json sets qk_norm=true without weights, and timm GluMlp fuses fc1 to 2*hidden!)
+    has_qk_norm = any(("q_norm" in k or "k_norm" in k) for k in sd.keys())
+    has_swiglu = any(("fc1_g" in k or "w12" in k or "gate_proj" in k) for k in sd.keys())
+    if (
+        not has_swiglu
+        and fc1_w0 is not None
+        and fc2_w0 is not None
+        and fc1_w0.shape[0] == 2 * fc2_w0.shape[1]
+    ):
+        has_swiglu = True
+
+    has_patch_norm = any("patch_embed.norm_layer." in k for k in sd.keys())
+
+    target_dev = torch.device(config.pupum2d_device) if config.pupum2d_device else default_device
+    extractor = PupuM2DFeatureExtractor(
+        source_sr=config.sample_rate,
+        embed_dim=embed_dim,
+        depth=depth,
+        num_heads=num_heads,
+        mlp_ratio=mlp_ratio,
+        n_mels=n_mels,
+        patch_size=patch_size,
+        pool_channels=config.pupum2d_pool_channels,
+        qk_norm=has_qk_norm,
+        swiglu_mlp=has_swiglu,
+        patch_norm=has_patch_norm,
+    )
+
+    # Remap common patch_embed key variants cleanly if needed
+    remapped: dict[str, torch.Tensor] = {}
+    target_keys = extractor.state_dict()
+    pw_shape = target_keys["patch_embed.proj.weight"].shape
+    pw_aliases = (
+        "patch_embed.proj.weight",
+        "patch_embed.weight",
+        "patch_embed.conv.weight",
+        "patch_embed.fc.weight",
+        "patch_embed.linear.weight",
+        "patch_proj.weight",
+        "stem.proj.weight",
+        "in_proj.weight",
+    )
+    pb_aliases = tuple(a.replace(".weight", ".bias") for a in pw_aliases)
+
+    for k, v in sd.items():
+        if k in pw_aliases:
+            if tuple(v.shape) == tuple(pw_shape):
+                remapped["patch_embed.proj.weight"] = v
+            elif v.ndim == 2 and tuple(v.shape) == (pw_shape[0], pw_shape[1] * pw_shape[2] * pw_shape[3]):
+                remapped["patch_embed.proj.weight"] = v.reshape(pw_shape)
+            else:
+                remapped[k] = v
+        elif k in pb_aliases and tuple(v.shape) == tuple(target_keys["patch_embed.proj.bias"].shape):
+            remapped["patch_embed.proj.bias"] = v
         else:
-            local_pow = hop_pow
-        local_rms = local_pow.sqrt().clamp_min(1e-4)
-        rms_env = F.interpolate(
-            local_rms,
-            size=waveform.shape[-1],
-            mode="linear",
-            align_corners=False,
+            remapped[k] = v
+
+    incompat = extractor.load_state_dict(remapped, strict=False)
+    loaded_n = len(target_keys) - len(incompat.missing_keys)
+    # Ignore resampler / mel_spec buffers in warning count
+    missing_learnable = [
+        k for k in incompat.missing_keys if not k.startswith(("resampler.", "mel_spec."))
+    ]
+    print(
+        f"Loaded frozen PupuM2D ({config.pupum2d_subdir}, branch={config.pupum2d_branch}, "
+        f"qk_norm={has_qk_norm}, swiglu={has_swiglu}, patch_norm={has_patch_norm}) from {ckpt_path}: "
+        f"matched {loaded_n}/{len(target_keys)} tensors"
+    )
+    if missing_learnable:
+        unexp = [(k, tuple(remapped[k].shape)) for k in incompat.unexpected_keys if k in remapped]
+        raw_non_blk = [
+            (k, tuple(v.shape))
+            for k, v in raw_sd.items()
+            if "blocks." not in k and "layers." not in k
+        ][:20]
+        raise RuntimeError(
+            f"PupuM2D key mismatch: {len(missing_learnable)} learnable tensors missing "
+            f"({missing_learnable[:6]}). Unexpected keys in branch: {unexp[:20]}. "
+            f"Non-block keys in raw checkpoint: {raw_non_blk}."
         )
-        return (wave_f / rms_env).to(dtype=waveform.dtype)
 
-    def forward(self, waveform: torch.Tensor, frames: int) -> torch.Tensor:
-        normed = self._local_normalize(waveform)
-        features = self.body(self.entry(normed))
-        if features.shape[-1] < frames:
-            features = F.pad(
-                features, (0, frames - features.shape[-1]), mode="replicate"
-            )
-        elif features.shape[-1] > frames:
-            features = features[..., :frames]
-        tokens = self.token_norm(self.proj(self.out_norm(features.transpose(1, 2))))
-        return tokens * self.gate
+    actual_in_dim = extractor.freq_bands * extractor.pool_channels
+    actual_layers = extractor.depth + 1
+    if actual_in_dim != config.cond_in_dim or actual_layers != config.cond_num_layers:
+        raise ValueError(
+            f"PupuM2D feature shape mismatch: loaded encoder outputs {actual_layers} layers x {actual_in_dim} ch "
+            f"(depth={extractor.depth}, freq_bands={extractor.freq_bands}, pool_channels={extractor.pool_channels}), "
+            f"but ModelConfig expects {config.cond_num_layers} layers x {config.cond_in_dim} ch."
+        )
+
+    use_bf16 = target_dev.type == "cuda" and torch.cuda.is_bf16_supported()
+    enc_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    extractor.encoder_dtype = enc_dtype
+    extractor.patch_embed.to(device=target_dev, dtype=enc_dtype)
+    extractor.blocks.to(device=target_dev, dtype=enc_dtype)
+    extractor.resampler.to(device=target_dev, dtype=torch.float32)
+    extractor.mel_spec.to(device=target_dev, dtype=torch.float32)
+    extractor.eval().requires_grad_(False)
+    return extractor
 
 
-class ResonantConvGateSeparator(nn.Module):
+# =============================================================================
+# 7. Complete HarmonicSubbandSeparator (Putting Everything Together)
+# =============================================================================
+
+class HarmonicSubbandSeparator(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
-        self.bands = build_bs_bands(config.n_fft, config.num_bands)
-        self.band_split = BandSplit(config, self.bands)
-        self.time_branch = TimeBranch(config)
-        self.time_band_gate = nn.Parameter(
-            torch.ones(config.num_bands, config.dim)
-        )
-        self.encoder = DualPathEncoder(config)
-        self.mask_head = MaskHead(config, self.bands)
+        self.bank = MultiSubbandBank(sample_rate=config.sample_rate)
 
-    def forward_masks_real(
+        self.subband_encoders = nn.ModuleDict()
+        self.subband_decoders = nn.ModuleDict()
+        self.band_slices: list[tuple[str, int, int]] = []
+        center_hz_list: list[torch.Tensor] = []
+        cursor = 0
+        for name, n_fft, hop, b0, b1, num_bands in SUBBAND_SPECS:
+            pack_factor = self.bank.base_hop // hop  # low=1, mid=2, high=4
+            bias_init, centers_hz = build_subband_mel_geometry(
+                config.sample_rate, n_fft, b0, b1, num_bands, config.sfc_heads
+            )
+            self.subband_encoders[name] = SingleSubbandSFCEncoder(
+                config, hop, b0, b1, num_bands, pack_factor, bias_init
+            )
+            self.subband_decoders[name] = SingleSubbandCDFDecoder(
+                config, b0, b1, num_bands, pack_factor, bias_init.transpose(-1, -2).contiguous()
+            )
+            self.band_slices.append((name, cursor, cursor + num_bands))
+            center_hz_list.append(centers_hz)
+            cursor += num_bands
+
+        band_center_hz = torch.cat(center_hz_list, dim=0)  # [256]
+        self.encoder = TwoRateHarmonicBackbone(config, band_center_hz)
+
+        # Frozen foundation encoder lives outside state_dict()/EMA/optimizer
+        self._ssl_encoder: nn.Module | None = None
+
+    def attach_ssl_encoder(self, ssl_encoder: nn.Module | None) -> None:
+        object.__setattr__(self, "_ssl_encoder", ssl_encoder)
+
+    def _encode_subbands(
         self,
-        mixture_real_imag: torch.Tensor,
-        mixture_audio: torch.Tensor,
-    ) -> torch.Tensor:
-        tokens = self.band_split.forward_real(mixture_real_imag)
-        time_tokens = self.time_branch(mixture_audio, tokens.shape[1])
-        gate = self.time_band_gate.to(dtype=tokens.dtype, device=tokens.device)
-        tokens = tokens + time_tokens.to(dtype=tokens.dtype).unsqueeze(2) * gate
-        tokens = self.encoder(tokens)
-        return self.mask_head.forward_real(tokens)
+        specs: dict[str, torch.Tensor],
+        target_t_low: int,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        tok_parts: list[torch.Tensor] = []
+        stems: dict[str, torch.Tensor] = {}
+        for name, _n_fft, _hop, _b0, _b1, _k in SUBBAND_SPECS:
+            tok_b, stem_b = self.subband_encoders[name](specs[name], target_t_low)
+            tok_parts.append(tok_b)
+            stems[name] = stem_b
+        return torch.cat(tok_parts, dim=2), stems
 
-    def forward(
-        self,
-        mixture_spec: torch.Tensor,
-        mixture_audio: torch.Tensor,
-    ) -> torch.Tensor:
-        mixture_spec_c64 = mixture_spec.to(torch.complex64)
-        mixture_real_imag = torch.view_as_real(mixture_spec_c64)
-        vocal_mask_ri = self.forward_masks_real(mixture_real_imag, mixture_audio)
-        return torch.view_as_complex(vocal_mask_ri)
+    def estimate_audio(self, mixture_audio: torch.Tensor) -> torch.Tensor:
+        """Returns estimated stems [B, 2, 2, L]."""
+        mix_specs, orig_len, pad_len = self.bank.analyze(mixture_audio)
+        t_low = mix_specs["low"].shape[-1]
 
-    def estimate_specs(
-        self,
-        mixture_spec: torch.Tensor,
-        mixture_audio: torch.Tensor,
-        mask_deadzone: float = 0.0,
-    ) -> torch.Tensor:
-        mixture_c64 = mixture_spec.to(torch.complex64)
-        vocal_mask = self(mixture_c64, mixture_audio)
-        raw_vocal_est = (vocal_mask * mixture_c64).unsqueeze(1)
-        mix_ref = mixture_c64[:, None]
-        if mask_deadzone > 0.0:
-            mix_mag = mix_ref.abs()
-            est_mag = raw_vocal_est.abs().clamp_min(1e-8)
-            thresh = mask_deadzone * mix_mag
-            gain = ((est_mag - thresh).clamp_min(0.0) / est_mag).clamp_max(1.0)
-            vocal_est = raw_vocal_est * gain
-        else:
-            vocal_est = raw_vocal_est
+        ssl_states: torch.Tensor | None = None
+        ssl_times: torch.Tensor | None = None
+        if self._ssl_encoder is not None and self.encoder.use_ssl:
+            with torch.no_grad():
+                ssl_states, ssl_times = self._ssl_encoder.extract_hidden_states(mixture_audio)
+            ssl_times = ssl_times.to(device=mixture_audio.device, dtype=torch.float32)
+            ssl_dtype = (
+                torch.get_autocast_dtype("cuda")
+                if (mixture_audio.is_cuda and torch.is_autocast_enabled("cuda"))
+                else torch.float32
+            )
+            ssl_states = ssl_states.to(device=mixture_audio.device, dtype=ssl_dtype)
 
-        other_est = mix_ref - vocal_est
-        return torch.cat((vocal_est, other_est), dim=1)
+        tokens, stem_feats = self._encode_subbands(mix_specs, t_low)
+        encoded = self.encoder(tokens, ssl_states=ssl_states, ssl_times=ssl_times)
+
+        vocal_subbands: dict[str, torch.Tensor] = {}
+        for name, k0, k1 in self.band_slices:
+            est_b = self.subband_decoders[name](
+                encoded[:, :, k0:k1, :], stem_feats[name], mix_specs[name]
+            )  # [B, 2, 2, F_b, T_b]
+            mix_b = mix_specs[name]  # [B, 2, F_b, T_b]
+            # Symmetric 2-stem subband mixture-consistency projection for vocals:
+            # v_proj = 0.5 * (mix + v_raw - o_raw); synthesize only vocals and
+            # derive other in the time domain to skip redundant stem-1 iSTFT work.
+            vocal_subbands[name] = 0.5 * (mix_b + est_b[:, 0] - est_b[:, 1])
+
+        v_est = self.bank.synthesize(vocal_subbands, orig_len, pad_len)
+        o_est = mixture_audio.float() - v_est
+        return torch.stack((v_est, o_est), dim=1)
+
 
 def power_compress_complex(
     spec: torch.Tensor,
@@ -1317,7 +2073,6 @@ class SeparationLoss(nn.Module):
         self.model_config = model_config
         self.loss_config = loss_config
         self.mrstft = MultiResolutionSTFTLoss()
-        self.activity_threshold = 1e-4
         window = torch.hann_window(model_config.win_length)
         self.register_buffer("window", window, persistent=False)
 
@@ -1326,23 +2081,15 @@ class SeparationLoss(nn.Module):
         estimates: torch.Tensor,
         mixture_spec: torch.Tensor,
         target_audio: torch.Tensor,
-        mixture_audio: torch.Tensor | None = None,
+        mixture_audio: torch.Tensor,
+        pred_audio: torch.Tensor,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         # Always compute losses in full fp32 precision for exact phase/SDR gradients
         estimates = estimates.to(torch.complex64)
         mixture_spec = mixture_spec.to(torch.complex64)
         target_audio = target_audio.float()
-        if mixture_audio is not None:
-            mixture_audio = mixture_audio.float()
-
-        pred_audio = make_istft(
-            estimates,
-            length=target_audio.shape[-1],
-            n_fft=self.model_config.n_fft,
-            hop_length=self.model_config.hop_length,
-            win_length=self.model_config.win_length,
-            window=self.window,
-        )
+        mixture_audio = mixture_audio.float()
+        pred_audio = pred_audio.float()
         target_specs = make_stft(
             target_audio,
             n_fft=self.model_config.n_fft,
@@ -1413,9 +2160,7 @@ class SeparationLoss(nn.Module):
         )
 
         cfg = self.loss_config
-        mixture_stem = (
-            mixture_audio if mixture_audio is not None else target_audio.sum(dim=1)
-        )
+        mixture_stem = mixture_audio
         silence_frame_weight = vocal_silence_weight(
             _stem_frame_power(target_audio[:, 0]),
             _stem_frame_power(mixture_stem),
@@ -1474,33 +2219,9 @@ class SeparationLoss(nn.Module):
             + cfg.mask_silence_weight * silence_mask
         )
 
-        with torch.no_grad():
-            pred_vocal_rms = pred_audio[:, 0].square().mean(dim=(-2, -1)).sqrt()
-            true_vocal_rms = target_audio[:, 0].square().mean(dim=(-2, -1)).sqrt()
-            active_segments = true_vocal_rms >= self.activity_threshold
-            if active_segments.any():
-                vocal_level_db = (
-                    20.0
-                    * torch.log10(
-                        (pred_vocal_rms[active_segments] + 1e-8)
-                        / (true_vocal_rms[active_segments] + 1e-8)
-                    )
-                ).mean()
-            else:
-                vocal_level_db = pred_audio.new_tensor(0.0)
-            vocal_mask_mag = (
-                estimates[:, 0].abs().sum(dim=(1, 2, 3))
-                / mixture_spec.abs().sum(dim=(1, 2, 3)).clamp_min(1e-6)
-            ).mean()
-
         metrics = {
             "wave": wave_loss.detach(),
-            "main_stft": main_stft_loss.detach(),
             "mrstft": mrstft_loss.detach(),
-            "silence_wave": silence_wave.detach(),
-            "silence_mask": silence_mask.detach(),
-            "vocal_level_db": vocal_level_db.detach(),
-            "vocal_mask_mag": vocal_mask_mag.detach(),
         }
         return total, metrics
 
@@ -1738,51 +2459,6 @@ def random_spectral_eq(
     return filtered * gain
 
 
-_PINK_NOISE_CACHE: dict[int, torch.Tensor] = {}
-
-
-def _pink_noise(length: int, sample_rate: int) -> torch.Tensor:
-    if length <= 0:
-        return torch.zeros(0)
-    needed = max(2**20, 4 * length)
-    buffer = _PINK_NOISE_CACHE.get(sample_rate)
-    if buffer is None or buffer.numel() < needed:
-        total = needed
-        freqs = torch.fft.rfftfreq(total, 1.0 / sample_rate).clamp_min(1.0)
-        amp = 1.0 / freqs.sqrt()
-        spec = torch.complex(
-            torch.randn(total // 2 + 1, dtype=torch.float32),
-            torch.randn(total // 2 + 1, dtype=torch.float32),
-        )
-        spec = spec * amp
-        spec[0] = 0.0
-        buffer = torch.fft.irfft(spec, total)
-        buffer = buffer / buffer.square().mean().sqrt().clamp_min(1e-8)
-        _PINK_NOISE_CACHE.clear()
-        _PINK_NOISE_CACHE[sample_rate] = buffer
-    offset = random.randint(0, buffer.shape[-1] - length)
-    return buffer[offset : offset + length].clone()
-
-
-def add_noise_floor(audio: torch.Tensor, sample_rate: int) -> torch.Tensor:
-    length = audio.shape[-1]
-    level_db = random.uniform(-68.0, -50.0)
-    level = 10.0 ** (level_db / 20.0) * audio.square().mean().sqrt().clamp_min(1e-8)
-    noise_l = _pink_noise(length, sample_rate)
-    noise_r = _pink_noise(length, sample_rate)
-    stereo_noise = torch.stack((noise_l, noise_r), dim=0).to(
-        device=audio.device, dtype=audio.dtype
-    )
-    return audio + level * stereo_noise
-
-
-def apply_saturation(audio: torch.Tensor) -> torch.Tensor:
-    drive = random.uniform(1.08, 1.35)
-    mix = random.uniform(0.15, 0.50)
-    wet = torch.tanh(drive * audio) / math.tanh(drive)
-    return mix * wet + (1.0 - mix) * audio
-
-
 def _frame_rms(audio: torch.Tensor, frame: int = 512) -> torch.Tensor:
     power = audio.square().mean(dim=0)
     n = power.shape[-1]
@@ -1822,13 +2498,17 @@ def apply_bus_compression(targets: torch.Tensor, frame: int = 512) -> torch.Tens
 
 
 class StemDataset(Dataset):
+    """Loads stereo 2-stem (vocals + instrumental/other, or sums bass+drums+other).
+    Returns (mixture [2, L], targets [2, 2, L]) with remix and augmentations active from step 0.
+    """
+
     def __init__(
         self,
         root_dir: str,
         sample_rate: int = 44_100,
         segment_samples: int = 352_800,
         virtual_size: int = 50_000,
-        remix_probability: float = 0.75,
+        remix_probability: float = 0.5,
         min_activity_rms: float = 1e-4,
     ):
         self.root_dir = root_dir
@@ -1840,14 +2520,13 @@ class StemDataset(Dataset):
         self.min_activity_rms = min_activity_rms
         self.tracks: list[dict[str, tuple[AudioInfo, ...]]] = []
         self.track_cum_weights: list[float] = []
-        self.multistem_other_tracks: list[dict[str, tuple[AudioInfo, ...]]] = []
 
         track_dirs = [
             os.path.join(root_dir, name)
             for name in os.listdir(root_dir)
             if os.path.isdir(os.path.join(root_dir, name))
         ]
-        print("Scanning track metadata...")
+        print(f"Scanning track metadata in {root_dir}...")
         running_weight = 0.0
         for track_dir in tqdm(track_dirs, desc="Caching tracks"):
             resolved = resolve_target_paths(track_dir)
@@ -1861,399 +2540,168 @@ class StemDataset(Dataset):
                     for path, info in zip(paths, infos)
                 )
             self.tracks.append(track)
-            common_duration = min(
-                self._target_duration(track[stem]) for stem in STEMS
-            )
+            common_duration = min(self._target_duration(track[s]) for s in STEMS)
             running_weight += max(common_duration, self.segment_seconds) ** 0.75
             self.track_cum_weights.append(running_weight)
-            if len(track["other"]) > 1:
-                self.multistem_other_tracks.append(track)
 
         if not self.tracks:
             raise RuntimeError(f"No complete {STEMS} tracks found under {root_dir!r}.")
-        print(f"Cached {len(self.tracks)} complete tracks")
+        print(f"Cached {len(self.tracks)} tracks")
 
     def __len__(self) -> int:
         return self.virtual_size
 
     def _choose_track(self) -> dict[str, tuple[AudioInfo, ...]]:
-        return random.choices(
-            self.tracks, cum_weights=self.track_cum_weights, k=1
-        )[0]
+        return random.choices(self.tracks, cum_weights=self.track_cum_weights, k=1)[0]
 
     def _load_segment(
-        self,
-        info: AudioInfo,
-        start_seconds: float,
-        num_samples: int | None = None,
+        self, info: AudioInfo, start_seconds: float, num_samples: int | None = None
     ) -> torch.Tensor:
-        desired_samples = (
-            self.segment_samples if num_samples is None else num_samples
-        )
-        desired_seconds = desired_samples / self.sample_rate
-        source_start = int(round(start_seconds * info.sample_rate))
-        source_frames = int(math.ceil(desired_seconds * info.sample_rate))
-        source_start = max(0, min(source_start, max(0, info.frames - 1)))
+        desired = self.segment_samples if num_samples is None else num_samples
+        desired_sec = desired / self.sample_rate
+        source_start = max(0, min(int(round(start_seconds * info.sample_rate)), max(0, info.frames - 1)))
+        source_frames = int(math.ceil(desired_sec * info.sample_rate))
         audio_np, source_sr = sf.read(
-            info.path,
-            start=source_start,
-            frames=source_frames,
-            dtype="float32",
-            always_2d=True,
+            info.path, start=source_start, frames=source_frames, dtype="float32", always_2d=True
         )
-        audio = torch.from_numpy(audio_np.T)
-        audio = torch.nan_to_num(audio)
+        audio = torch.nan_to_num(torch.from_numpy(audio_np.T))
         if audio.shape[0] == 1:
             audio = audio.repeat(2, 1)
         elif audio.shape[0] > 2:
             audio = audio[:2]
-
         if source_sr != self.sample_rate:
             audio = torchaudio.functional.resample(audio, source_sr, self.sample_rate)
-
-        if audio.shape[-1] < desired_samples:
-            audio = F.pad(audio, (0, desired_samples - audio.shape[-1]))
-        else:
-            audio = audio[..., :desired_samples]
-        return audio.contiguous()
-
-    def _load_target(
-        self,
-        infos: Sequence[AudioInfo],
-        start_seconds: float,
-        num_samples: int | None = None,
-        jitter_components: bool = False,
-    ) -> torch.Tensor:
-        components = [
-            self._load_segment(info, start_seconds, num_samples=num_samples)
-            for info in infos
-        ]
-        if jitter_components and len(components) > 1:
-            components = [
-                comp * db_to_gain(random.uniform(-2.5, 2.5))
-                for comp in components
-            ]
-        return torch.stack(components).sum(dim=0)
+        if audio.shape[-1] < desired:
+            audio = F.pad(audio, (0, desired - audio.shape[-1]))
+        return audio[..., :desired].contiguous()
 
     @staticmethod
     def _target_duration(infos: Sequence[AudioInfo]) -> float:
         return min(info.duration for info in infos)
 
-    def _random_start(
-        self,
-        infos: Sequence[AudioInfo],
-        needed_seconds: float | None = None,
-    ) -> float:
-        span = self.segment_seconds if needed_seconds is None else needed_seconds
-        duration = self._target_duration(infos)
-        return random.uniform(0.0, max(0.0, duration - span))
+    def _random_start(self, infos: Sequence[AudioInfo], needed_sec: float) -> float:
+        return random.uniform(0.0, max(0.0, self._target_duration(infos) - needed_sec))
 
-    def _sample_active_vocal(self, semitones: float) -> torch.Tensor:
-        orig_f, new_f, needed_samples = pitch_shift_plan(
-            semitones, self.segment_samples
-        )
-        needed_sec = needed_samples / self.sample_rate
-        vocal_crop: torch.Tensor | None = None
-        for _ in range(4):
-            v_track = self._choose_track()
-            v_infos = v_track["vocals"]
-            raw = self._load_target(
-                v_infos,
-                self._random_start(v_infos, needed_sec),
-                num_samples=needed_samples,
-            )
-            vocal_crop = apply_rational_pitch_shift(
-                raw, orig_f, new_f, self.segment_samples
-            )
-            if vocal_crop.square().mean().sqrt() >= self.min_activity_rms:
-                break
-        assert vocal_crop is not None
-        return vocal_crop
+    def _load_stem(self, infos: Sequence[AudioInfo], start_sec: float, ns: int, of: int, nf: int) -> torch.Tensor:
+        parts = [
+            apply_rational_pitch_shift(self._load_segment(info, start_sec, ns), of, nf, self.segment_samples)
+            for info in infos
+        ]
+        return parts[0] if len(parts) == 1 else torch.stack(parts, dim=0).sum(dim=0)
 
-    def _sample_targets(self) -> torch.Tensor:
+    def _sample_one(self) -> torch.Tensor:
         pitch_prob = 0.35
-
         if random.random() < self.remix_probability:
-            v_shift = (
-                random.uniform(-2.0, 2.0) if random.random() < pitch_prob else 0.0
-            )
-            vocal_crop = self._sample_active_vocal(v_shift)
+            v_shift = random.uniform(-2.0, 2.0) if random.random() < pitch_prob else 0.0
+            of, nf, ns = pitch_shift_plan(v_shift, self.segment_samples)
+            vt = self._choose_track()
+            v = self._load_stem(vt["vocals"], self._random_start(vt["vocals"], ns / self.sample_rate), ns, of, nf)
 
-            # Multi-vocal harmony / backing-vocal simulation so overlapping voices
-            # are retained in vocals rather than leaked into accompaniment
-            if random.random() < 0.15:
-                h_shift = (
-                    random.uniform(-2.0, 2.0)
-                    if random.random() < pitch_prob
-                    else 0.0
-                )
-                harmony = self._sample_active_vocal(h_shift)
-                h_gain = db_to_gain(random.uniform(-12.0, -3.5))
-                h_pan = random.uniform(-0.35, 0.35)
-                harmony = torch.stack(
-                    (
-                        harmony[0] * math.sqrt(1.0 - h_pan),
-                        harmony[1] * math.sqrt(1.0 + h_pan),
-                    ),
-                    dim=0,
-                )
-                vocal_crop = vocal_crop + h_gain * harmony
+            o_shift = random.uniform(-2.0, 2.0) if random.random() < pitch_prob else 0.0
+            of2, nf2, ns2 = pitch_shift_plan(o_shift, self.segment_samples)
+            ot = self._choose_track()
+            o = self._load_stem(ot["other"], self._random_start(ot["other"], ns2 / self.sample_rate), ns2, of2, nf2)
+            return torch.stack((v, o), dim=0)
 
-            o_shift = (
-                random.uniform(-2.0, 2.0) if random.random() < pitch_prob else 0.0
-            )
-            orig_f, new_f, needed_samples = pitch_shift_plan(
-                o_shift, self.segment_samples
-            )
-            needed_sec = needed_samples / self.sample_rate
-            o_track = self._choose_track()
-            o_infos = o_track["other"]
+        # Authentic paired track
+        sh = random.uniform(-2.0, 2.0) if random.random() < pitch_prob else 0.0
+        of, nf, ns = pitch_shift_plan(sh, self.segment_samples)
+        ns_sec = ns / self.sample_rate
+        tr = self._choose_track()
+        common_dur = min(self._target_duration(tr[s]) for s in STEMS)
+        start = random.uniform(0.0, max(0.0, common_dur - ns_sec))
+        v = self._load_stem(tr["vocals"], start, ns, of, nf)
+        o = self._load_stem(tr["other"], start, ns, of, nf)
+        return torch.stack((v, o), dim=0)
 
-            if len(o_infos) > 1 and len(self.multistem_other_tracks) > 1 and random.random() < 0.6:
-                parts: list[torch.Tensor] = []
-                for comp_idx in range(len(o_infos)):
-                    donor = random.choice(self.multistem_other_tracks)
-                    donor_infos = donor["other"]
-                    info = donor_infos[min(comp_idx, len(donor_infos) - 1)]
-                    comp = self._load_segment(
-                        info,
-                        self._random_start((info,), needed_sec),
-                        num_samples=needed_samples,
-                    )
-                    parts.append(comp * db_to_gain(random.uniform(-2.5, 2.5)))
-                raw_other = torch.stack(parts).sum(dim=0)
-            else:
-                raw_other = self._load_target(
-                    o_infos,
-                    self._random_start(o_infos, needed_sec),
-                    num_samples=needed_samples,
-                    jitter_components=True,
-                )
-            other_crop = apply_rational_pitch_shift(
-                raw_other, orig_f, new_f, self.segment_samples
-            )
-            return torch.stack((vocal_crop, other_crop))
-
-        shared_shift = (
-            random.uniform(-2.0, 2.0) if random.random() < pitch_prob else 0.0
-        )
-        orig_f, new_f, needed_samples = pitch_shift_plan(
-            shared_shift, self.segment_samples
-        )
-        needed_sec = needed_samples / self.sample_rate
-
-        targets_pair: torch.Tensor | None = None
-        for _ in range(3):
-            track = self._choose_track()
-            common_duration = min(
-                self._target_duration(track[stem]) for stem in STEMS
-            )
-            start = random.uniform(
-                0.0, max(0.0, common_duration - needed_sec)
-            )
-            raw_pair = torch.stack(
-                [
-                    self._load_target(
-                        track[stem], start, num_samples=needed_samples
-                    )
-                    for stem in STEMS
-                ]
-            )
-            targets_pair = apply_rational_pitch_shift(
-                raw_pair, orig_f, new_f, self.segment_samples
-            )
-            if targets_pair.sum(dim=0).square().mean().sqrt() >= self.min_activity_rms:
-                break
-        assert targets_pair is not None
-        return targets_pair
-
-    @staticmethod
-    def _augment(
-        targets: torch.Tensor,
-        sample_rate: int,
-    ) -> torch.Tensor:
-        gains_db = torch.empty(targets.shape[0]).uniform_(-6.0, 4.0)
-        gains = torch.pow(10.0, gains_db / 20.0).view(-1, 1, 1)
-        targets = targets * gains
-
-        for stem_index in range(targets.shape[0]):
-            if random.random() < 0.5:
-                targets[stem_index] = -targets[stem_index]
-            width = (
-                random.uniform(0.35, 1.35)
-                if stem_index == 0
-                else random.uniform(0.70, 1.30)
-            )
-            mid = (targets[stem_index, 0] + targets[stem_index, 1]) * 0.5
-            side = (targets[stem_index, 0] - targets[stem_index, 1]) * 0.5 * width
-            # Subtle stereo pan jitter on individual stems before summing to mixture
-            pan = random.uniform(-0.12, 0.12)
-            left_gain = math.sqrt(1.0 - pan)
-            right_gain = math.sqrt(1.0 + pan)
-            targets[stem_index, 0] = (mid + side) * left_gain
-            targets[stem_index, 1] = (mid - side) * right_gain
-
+    def _augment_pair(self, t2: torch.Tensor) -> torch.Tensor:
+        stems2 = t2.clone()
+        for i in range(2):
+            g = db_to_gain(random.uniform(-6.0, 4.0))
+            sign = -1.0 if random.random() < 0.5 else 1.0
+            stems2[i] = stems2[i] * (g * sign)
         if random.random() < 0.5:
-            targets = targets.flip(dims=(1,))
-
-        # Clean, unmodified low-end preservation: NO unconditional vocal high-pass!
-        vocal = targets[0]
-        other_rms = targets[1].square().mean().sqrt()
-        if random.random() < 0.03 and other_rms > 2e-3:
-            vocal = torch.zeros_like(vocal)
-        elif random.random() < 0.14:
-            vocal = vocal.clone()
-            samples = vocal.shape[-1]
-            for _ in range(random.randint(1, 2)):
-                span = random.randint(max(64, samples // 40), max(65, samples // 3))
-                start = random.randint(0, max(0, samples - span))
-                end = min(samples, start + span)
-                ramp = min(1024, max(0, (end - start) // 8))
-                envelope = vocal.new_ones(samples)
-                envelope[start:end] = 0.0
-                if ramp > 1:
-                    fade = torch.linspace(1.0, 0.0, ramp, device=vocal.device)
-                    left = max(0, start - ramp)
-                    if left < start:
-                        envelope[left:start] = torch.minimum(
-                            envelope[left:start], fade[-(start - left) :]
-                        )
-                    right = min(samples, end + ramp)
-                    if end < right:
-                        envelope[end:right] = torch.minimum(
-                            envelope[end:right], fade[: right - end].flip(0)
-                        )
-                vocal.mul_(envelope)
-
+            stems2 = stems2.flip(dims=(1,))
         if random.random() < 0.20:
-            vocal = random_spectral_eq(vocal, sample_rate)
-        if random.random() < 0.10:
-            vocal = apply_saturation(vocal)
-        if random.random() < 0.10:
-            vocal = apply_reverb(vocal, sample_rate)
-        targets[0] = vocal
-
-        other = targets[1]
+            stems2[0] = random_spectral_eq(stems2[0], self.sample_rate)
         if random.random() < 0.20:
-            other = random_spectral_eq(other, sample_rate)
+            stems2[1] = random_spectral_eq(stems2[1], self.sample_rate)
         if random.random() < 0.10:
-            other = apply_saturation(other)
+            stems2[0] = apply_reverb(stems2[0], self.sample_rate)
         if random.random() < 0.10:
-            other = apply_reverb(other, sample_rate)
-        if random.random() < 0.08:
-            other = add_noise_floor(other, sample_rate)
-        targets[1] = other
-
+            stems2[1] = apply_reverb(stems2[1], self.sample_rate)
         if random.random() < 0.16:
-            targets = apply_bus_compression(targets)
-
+            stems2 = apply_bus_compression(stems2)
         global_gain = db_to_gain(random.uniform(-4.0, 3.0))
-        targets = targets * global_gain
-        peak = targets.sum(dim=0).abs().amax()
+        stems2 = stems2 * global_gain
+        peak = stems2.sum(dim=0).abs().amax()
         if peak > 1.0:
-            targets = targets * (0.98 / peak)
-        return targets
+            stems2 = stems2 * (0.98 / peak)
+        return stems2
 
     def __getitem__(self, _: int) -> tuple[torch.Tensor, torch.Tensor]:
         last_error: Exception | None = None
-        for _attempt in range(20):
+        for _ in range(20):
             try:
-                targets = self._augment(
-                    self._sample_targets(), self.sample_rate
-                )
-                mixture = targets.sum(dim=0)
-                if mixture.square().mean().sqrt() < self.min_activity_rms:
+                t2 = self._augment_pair(self._sample_one())
+                mix = t2.sum(dim=0)
+                if mix.square().mean().sqrt() < self.min_activity_rms:
                     continue
-                return mixture, targets
-            except Exception as error:
-                last_error = error
-        raise RuntimeError(f"Unable to load a valid training example: {last_error}")
+                return mix, t2
+            except Exception as err:
+                last_error = err
+        raise RuntimeError(f"Unable to load valid training sample: {last_error}")
 
 
 class WeightedDataset(Dataset):
-    def __init__(
-        self,
-        datasets: Sequence[Dataset],
-        weights: Sequence[float],
-    ):
-        if not datasets:
-            raise ValueError("WeightedDataset needs at least one source dataset.")
-        if len(datasets) != len(weights):
-            raise ValueError(
-                f"Got {len(datasets)} datasets but {len(weights)} weights."
-            )
-        if any(weight <= 0.0 for weight in weights):
-            raise ValueError("WeightedDataset weights must be positive.")
+    def __init__(self, datasets: Sequence[Dataset], weights: Sequence[float]):
         self.datasets = list(datasets)
         total = float(sum(weights))
-        self.probabilities = [float(weight) / total for weight in weights]
-        first = self.datasets[0]
-        self.sample_rate = first.sample_rate
-        self.segment_samples = first.segment_samples
+        self.probabilities = [float(w) / total for w in weights]
+        self.sample_rate = self.datasets[0].sample_rate
+        self.segment_samples = self.datasets[0].segment_samples
 
     def __len__(self) -> int:
-        return sum(len(dataset) for dataset in self.datasets)
+        return sum(len(ds) for ds in self.datasets)
 
-    def __getitem__(self, _: int) -> tuple[torch.Tensor, torch.Tensor]:
-        choice = random.choices(
-            range(len(self.datasets)), weights=self.probabilities, k=1
-        )[0]
-        dataset = self.datasets[choice]
-        return dataset[random.randrange(len(dataset))]
+    def __getitem__(self, _: int):
+        ds = random.choices(self.datasets, weights=self.probabilities, k=1)[0]
+        return ds[random.randrange(len(ds))]
 
 
 def parse_weighted_dirs(args: argparse.Namespace) -> list[tuple[str, float]]:
     if args.data_dir:
         return [(args.data_dir, 1.0)]
-    dirs = [part.strip() for part in args.data_dirs.split(",") if part.strip()]
-    raw_weights = [
-        part.strip() for part in args.data_weights.split(",") if part.strip()
-    ]
-    if len(dirs) != len(raw_weights):
-        raise ValueError(
-            f"Got {len(dirs)} --data_dirs entries but {len(raw_weights)} "
-            "--data_weights entries; the counts must match."
-        )
-    try:
-        weights = [float(text) for text in raw_weights]
-    except ValueError:
-        raise ValueError(
-            "--data_weights must be comma-separated numbers, got "
-            f"{args.data_weights!r}."
-        ) from None
-    if any(weight <= 0.0 for weight in weights):
-        raise ValueError("--data_weights entries must be positive.")
-    return list(zip(dirs, weights))
+    dirs = [p.strip() for p in args.data_dirs.split(",") if p.strip()]
+    ws = [float(p.strip()) for p in args.data_weights.split(",") if p.strip()]
+    if len(dirs) != len(ws) or any(w <= 0 for w in ws):
+        raise ValueError("Invalid --data_dirs / --data_weights.")
+    return list(zip(dirs, ws))
 
 
-def build_training_dataset(
-    args: argparse.Namespace,
-    config: ModelConfig,
-) -> Dataset:
+def build_training_dataset(args: argparse.Namespace, config: ModelConfig) -> Dataset:
     sources = parse_weighted_dirs(args)
-    stem_datasets = [
-        StemDataset(
-            root_dir=root_dir,
-            sample_rate=config.sample_rate,
-            segment_samples=args.segment_samples,
-            virtual_size=args.dataset_size,
-            remix_probability=args.remix_probability,
-        )
-        for root_dir, _weight in sources
+    dsets = [
+        StemDataset(d, config.sample_rate, args.segment_samples, args.dataset_size, args.remix_probability)
+        for d, _w in sources
     ]
-    if len(stem_datasets) == 1:
-        print(f"Training from data directory: {sources[0][0]}")
-        return stem_datasets[0]
-    total_weight = sum(weight for _root_dir, weight in sources)
-    summary = ", ".join(
-        f"{root_dir} (weight {weight:g}, "
-        f"{weight / total_weight * 100.0:.1f}% of samples)"
-        for root_dir, weight in sources
-    )
-    print(f"Training from weighted data sources: {summary}")
-    return WeightedDataset(
-        stem_datasets,
-        [weight for _root_dir, weight in sources],
+    return dsets[0] if len(dsets) == 1 else WeightedDataset(dsets, [w for _d, w in sources])
+
+
+def make_training_dataloader(dataset: Dataset, args: argparse.Namespace, device: torch.device, seed: int) -> DataLoader:
+    g = torch.Generator()
+    g.manual_seed(int(seed) % (2**31 - 1))
+    return DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(args.num_workers > 0),
+        prefetch_factor=2 if args.num_workers > 0 else None,
+        worker_init_fn=seed_worker,
+        generator=g,
+        drop_last=True,
     )
 
 
@@ -2338,66 +2786,220 @@ class _EMAStateView(nn.Module):
         return None
 
 
-NO_DECAY_KEYWORDS = ("bias", "norm", "gamma", "gate")
+NO_DECAY_KEYWORDS = (
+    "bias",
+    "norm",
+    "gamma",
+    "gate",
+    "queries",
+    "bin_pos",
+    "pos_bias",
+    "layer_weights",
+    "prototypes",
+)
 
 
-def split_decay_parameters(
-    model: nn.Module,
-    weight_decay: float,
-) -> list[dict]:
-    decay_params: list[nn.Parameter] = []
-    no_decay_params: list[nn.Parameter] = []
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
+def _is_no_decay_param(name: str, param: nn.Parameter) -> bool:
+    lower = name.lower()
+    return (
+        param.ndim < 2
+        or lower.endswith("_b")
+        or any(tok in lower for tok in NO_DECAY_KEYWORDS)
+    )
+
+
+def _is_muon_param(name: str, param: nn.Parameter) -> bool:
+    if param.ndim != 2:
+        return False
+    lower = name.lower()
+    return not any(
+        skip in lower
+        for skip in (
+            "cdf_out",
+            "queries",
+            "bin_pos",
+            "pos_bias",
+            "prototypes",
+            "norm",
+            "ssl_adapters",
+        )
+    )
+
+
+def zeropower_via_newtonschulz5(
+    grad: torch.Tensor,
+    steps: int = 5,
+) -> torch.Tensor:
+    """Quintic Newton-Schulz orthogonalization for Muon (Keller Jordan)."""
+    assert grad.ndim == 2
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    x = grad.bfloat16() if (grad.is_cuda and torch.cuda.is_bf16_supported()) else grad.float()
+    transposed = x.shape[0] > x.shape[1]
+    if transposed:
+        x = x.mT
+    x = x / (x.norm() + 1e-7)
+    for _ in range(steps):
+        a_mat = x @ x.mT
+        b_mat = b * a_mat + c * (a_mat @ a_mat)
+        x = a * x + b_mat @ x
+    if transposed:
+        x = x.mT
+    return x
+
+
+class MuonAdamW(torch.optim.Optimizer):
+    """Single optimizer combining Muon (for 2-D hidden matrices) and decoupled AdamW
+    (for embeddings, convs, positional biases, norms, biases, and output heads).
+    Fully compatible with GradScaler, clip_grad_norm_, and standard state_dict I/O.
+    """
+
+    def __init__(
+        self,
+        params: Sequence[dict],
+        lr: float = 1e-4,
+        weight_decay: float = 1e-2,
+        momentum: float = 0.95,
+        ns_steps: int = 5,
+        adamw_betas: tuple[float, float] = (0.9, 0.98),
+        adamw_eps: float = 1e-8,
+        muon_rms_scale: float = 0.2,
+    ):
+        defaults = dict(
+            lr=lr,
+            weight_decay=weight_decay,
+            momentum=momentum,
+            ns_steps=ns_steps,
+            adamw_betas=adamw_betas,
+            adamw_eps=adamw_eps,
+            muon_rms_scale=muon_rms_scale,
+            use_muon=False,
+            has_decay=True,
+            lr_scale=1.0,
+        )
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = group["lr"]
+            wd = group["weight_decay"]
+            use_muon = group["use_muon"]
+
+            if use_muon:
+                momentum = group["momentum"]
+                ns_steps = group["ns_steps"]
+                rms_scale = group["muon_rms_scale"]
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    state = self.state[p]
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(g)
+                    buf = state["momentum_buffer"]
+                    buf.mul_(momentum).add_(g)
+                    u = g.add(buf, alpha=momentum)
+                    ortho = zeropower_via_newtonschulz5(u, steps=ns_steps)
+                    scale = rms_scale * math.sqrt(max(p.shape[0], p.shape[1]))
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(ortho.to(dtype=p.dtype), alpha=-lr * scale)
+            else:
+                beta1, beta2 = group["adamw_betas"]
+                eps = group["adamw_eps"]
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad.float()
+                    state = self.state[p]
+                    if "step" not in state:
+                        state["step"] = 0
+                        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    state["step"] += 1
+                    step_num = int(state["step"])
+                    exp_avg = state["exp_avg"]
+                    exp_avg_sq = state["exp_avg_sq"]
+
+                    exp_avg.mul_(beta1).add_(g, alpha=1.0 - beta1)
+                    exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                    bc1 = 1.0 - beta1**step_num
+                    bc2 = 1.0 - beta2**step_num
+                    step_size = lr / bc1
+                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
+
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.addcdiv_(exp_avg.to(dtype=p.dtype), denom.to(dtype=p.dtype), value=-step_size)
+
+        return loss
+
+
+def split_decay_parameters(model: nn.Module, weight_decay: float) -> list[dict]:
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
             continue
-        lower = name.lower()
-        if (
-            param.ndim < 2
-            or lower.endswith("_b")
-            or any(token in lower for token in NO_DECAY_KEYWORDS)
-        ):
-            no_decay_params.append(param)
-        else:
-            decay_params.append(param)
+        (no_decay if _is_no_decay_param(name, p) else decay).append(p)
     return [
-        {"params": decay_params, "weight_decay": weight_decay},
-        {"params": no_decay_params, "weight_decay": 0.0},
+        {"params": decay, "weight_decay": weight_decay, "has_decay": True, "lr_scale": 1.0},
+        {"params": no_decay, "weight_decay": 0.0, "has_decay": False, "lr_scale": 1.0},
     ]
+
+
+def split_muon_parameters(model: nn.Module, weight_decay: float, adamw_lr_scale: float = 0.5) -> list[dict]:
+    m_p, a_d, a_n = [], [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if _is_muon_param(name, p):
+            m_p.append(p)
+        elif _is_no_decay_param(name, p):
+            a_n.append(p)
+        else:
+            a_d.append(p)
+    groups = []
+    if m_p:
+        groups.append({"params": m_p, "weight_decay": weight_decay, "use_muon": True, "has_decay": True, "lr_scale": 1.0})
+    if a_d:
+        groups.append({"params": a_d, "weight_decay": weight_decay, "use_muon": False, "has_decay": True, "lr_scale": adamw_lr_scale})
+    if a_n:
+        groups.append({"params": a_n, "weight_decay": 0.0, "use_muon": False, "has_decay": False, "lr_scale": adamw_lr_scale})
+    return groups
 
 
 def build_optimizer(
     model: nn.Module,
+    optimizer_name: str,
     lr: float,
     weight_decay: float,
     fused: bool = False,
+    adamw_lr_scale: float = 0.5,
 ) -> torch.optim.Optimizer:
-    param_groups = split_decay_parameters(model, weight_decay)
-    return torch.optim.AdamW(
-        param_groups,
-        lr=lr,
-        betas=(0.9, 0.98),
-        eps=1e-8,
-        weight_decay=weight_decay,
-        fused=fused,
-    )
+    if optimizer_name == "muon":
+        groups = split_muon_parameters(model, weight_decay, adamw_lr_scale)
+        n_m = sum(p.numel() for g in groups if g["use_muon"] for p in g["params"])
+        n_a = sum(p.numel() for g in groups if not g["use_muon"] for p in g["params"])
+        print(f"Optimizer: MuonAdamW (Muon: {n_m/1e6:.2f}M @ {lr:.2e}, AdamW: {n_a/1e6:.2f}M @ {lr*adamw_lr_scale:.2e})")
+        return MuonAdamW(groups, lr=lr, weight_decay=weight_decay)
+    return torch.optim.AdamW(split_decay_parameters(model, weight_decay), lr=lr, betas=(0.9, 0.98), fused=fused)
 
 
 def compute_scheduled_lr(
-    step: int,
-    warmup_start_step: int,
-    max_steps: int,
-    base_lr: float,
-    min_lr: float,
-    warmup_steps: int,
+    step: int, warmup_start_step: int, max_steps: int, base_lr: float, min_lr: float, warmup_steps: int
 ) -> float:
     elapsed = max(0, step - warmup_start_step)
     if warmup_steps > 0 and elapsed < warmup_steps:
         return base_lr * float(elapsed + 1) / float(warmup_steps)
     decay_start = warmup_start_step + warmup_steps
     if max_steps > 0 and max_steps > decay_start:
-        progress = min(1.0, max(0.0, float(step - decay_start) / float(max_steps - decay_start)))
-        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-        return min_lr + (base_lr - min_lr) * cosine
+        prog = min(1.0, max(0.0, float(step - decay_start) / float(max_steps - decay_start)))
+        return min_lr + (base_lr - min_lr) * 0.5 * (1.0 + math.cos(math.pi * prog))
     return base_lr
 
 
@@ -2415,18 +3017,6 @@ def peek_checkpoint_step(checkpoint_path: str | None) -> int:
             del data
     except Exception:
         return 0
-
-
-def find_latest_checkpoint(folder: str = "ckpts") -> str | None:
-    paths = list(Path(folder).glob("checkpoint_step_*.pt"))
-    if not paths:
-        return None
-
-    def step(path: Path) -> int:
-        match = re.search(r"step_(\d+)", path.name)
-        return int(match.group(1)) if match else 0
-
-    return str(max(paths, key=step))
 
 
 def find_latest_compatible_checkpoint(
@@ -2504,7 +3094,7 @@ def find_best_checkpoint(
 
 def save_checkpoint(
     path: str,
-    model: ResonantConvGateSeparator,
+    model: HarmonicSubbandSeparator,
     ema: EMA,
     optimizer: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler,
@@ -2626,108 +3216,48 @@ def autocast_context(device: torch.device, precision: str):
 
 @torch.inference_mode()
 def separate_tensor(
-    model: ResonantConvGateSeparator,
+    model: HarmonicSubbandSeparator,
     mixture: torch.Tensor,
     chunk_size: int,
     overlap: int,
     device: torch.device,
     precision: str = "bf16",
     show_progress: bool = False,
-    mask_deadzone: float = 0.0,
 ) -> list[torch.Tensor]:
-    if mixture.ndim != 2:
-        raise ValueError("Mixture must be [channels, samples].")
+    mixture = mixture.to(device=device, dtype=torch.float32)
     if mixture.shape[0] == 1:
         mixture = mixture.repeat(2, 1)
-    if mixture.shape[0] != model.config.audio_channels:
-        raise ValueError(
-            f"Expected {model.config.audio_channels} channels, got {mixture.shape[0]}."
-        )
-
-    mixture = mixture.to(device=device, dtype=torch.float32)
     orig_length = mixture.shape[-1]
-    # Reflect-pad multi-chunk tracks so song start and end sit inside bidirectional context
-    edge_pad = (
-        min(overlap // 2, orig_length - 1)
-        if orig_length > chunk_size and overlap > 0
-        else 0
-    )
-    if edge_pad > 0:
-        padded_mix = F.pad(mixture.unsqueeze(0), (edge_pad, edge_pad), mode="reflect").squeeze(0)
-    else:
-        padded_mix = mixture
-
+    edge_pad = min(overlap // 2, orig_length - 1) if orig_length > chunk_size and overlap > 0 else 0
+    padded_mix = F.pad(mixture.unsqueeze(0), (edge_pad, edge_pad), mode="reflect").squeeze(0) if edge_pad > 0 else mixture
     total_length = padded_mix.shape[-1]
     starts = chunk_starts(total_length, chunk_size, overlap)
-    output = torch.zeros(
-        model.config.num_stems,
-        model.config.audio_channels,
-        total_length,
-        device=device,
-        dtype=torch.float32,
-    )
+    out_stems = len(STEMS)
+    output = torch.zeros(out_stems, 2, total_length, device=device, dtype=torch.float32)
     weight_sum = torch.zeros(total_length, device=device, dtype=torch.float32)
-    stft_window = torch.hann_window(model.config.win_length, device=device)
 
-    iterator: Iterable[int] = starts
-    if show_progress:
-        iterator = tqdm(starts, desc="Separating", leave=False)
-
+    iterator: Iterable[int] = tqdm(starts, desc="Separating", leave=False) if show_progress else starts
     for start in iterator:
         usable = min(chunk_size, total_length - start)
         chunk = padded_mix[:, start : start + usable]
         if usable < chunk_size:
             pad = chunk_size - usable
-            if usable > 1:
-                reflect = min(pad, usable - 1)
-                chunk = F.pad(chunk.unsqueeze(0), (0, reflect), mode="reflect").squeeze(0)
-                if reflect < pad:
-                    chunk = F.pad(chunk, (0, pad - reflect))
-            else:
-                chunk = F.pad(chunk, (0, pad))
-
-        spec = make_stft(
-            chunk.unsqueeze(0),
-            n_fft=model.config.n_fft,
-            hop_length=model.config.hop_length,
-            win_length=model.config.win_length,
-            window=stft_window,
-        )
+            ref = min(pad, max(0, usable - 1))
+            if ref > 0:
+                chunk = F.pad(chunk.unsqueeze(0), (0, ref), mode="reflect").squeeze(0)
+            if ref < pad:
+                chunk = F.pad(chunk, (0, pad - ref))
         with autocast_context(device, precision):
-            estimated_specs = model.estimate_specs(
-                spec, chunk.unsqueeze(0), mask_deadzone=mask_deadzone
-            )
-
-        estimated = make_istft(
-            estimated_specs,
-            length=chunk_size,
-            n_fft=model.config.n_fft,
-            hop_length=model.config.hop_length,
-            win_length=model.config.win_length,
-            window=stft_window,
-        ).squeeze(0)
-
-        is_first = start == 0
-        is_last = start + chunk_size >= total_length
-        window = crossfade_window(
-            chunk_size,
-            overlap,
-            fade_in=not is_first,
-            fade_out=not is_last,
-            device=device,
-            dtype=estimated.dtype,
-        )[:usable]
-        output[..., start : start + usable] += estimated[..., :usable] * window
-        weight_sum[start : start + usable] += window
+            est = model.estimate_audio(chunk.unsqueeze(0)).squeeze(0)
+        win = crossfade_window(chunk_size, overlap, start != 0, start + chunk_size < total_length, device, est.dtype)[:usable]
+        output[..., start : start + usable] += est[..., :usable] * win
+        weight_sum[start : start + usable] += win
 
     output = output / weight_sum.clamp_min(1e-8)
     if edge_pad > 0:
         output = output[..., edge_pad : edge_pad + orig_length]
-
-    if mask_deadzone <= 0.0:
-        residual = mixture - output.sum(dim=0)
-        output[1] = output[1] + residual
-    return [output[index] for index in range(model.config.num_stems)]
+    output[1] = output[1] + (mixture - output.sum(dim=0))
+    return [output[i] for i in range(out_stems)]
 
 
 def calculate_track_sdr(
@@ -2755,206 +3285,70 @@ def calculate_track_sdr(
 
 
 @torch.inference_mode()
-def calculate_vocal_residue_db(
-    prediction: torch.Tensor,
-    target: torch.Tensor,
-    mixture: torch.Tensor,
-    frame: int = SILENCE_FRAME,
-    active_db: float = -45.0,
-) -> float | None:
-    pred_power = _stem_frame_power(prediction, frame)
-    target_power = _stem_frame_power(target, frame)
-    mixture_power = _stem_frame_power(mixture, frame)
-    weight = vocal_silence_weight(
-        target_power, mixture_power, floor_db=-65.0, active_db=active_db
-    )
-    total_weight = weight.sum()
-    if float(total_weight) <= 0.0:
-        return None
-    ratio_db = 10.0 * torch.log10(
-        (pred_power + 1e-10) / (mixture_power + 1e-10)
-    ).clamp_min(-120.0)
-    return float((ratio_db * weight).sum() / total_weight)
-
-
-@torch.inference_mode()
-def calculate_other_spill_db(
-    prediction: torch.Tensor,
-    target: torch.Tensor,
-    vocal: torch.Tensor,
-    mixture: torch.Tensor,
-    frame: int = SILENCE_FRAME,
-    active_db: float = -25.0,
-) -> float | None:
-    mixture_power = _stem_frame_power(mixture, frame)
-    audible = (
-        mixture_power > 1e-4 * mixture_power.amax().clamp_min(1e-12)
-    ).to(mixture_power.dtype)
-    active = (
-        1.0
-        - vocal_silence_weight(
-            _stem_frame_power(vocal, frame),
-            mixture_power,
-            floor_db=-60.0,
-            active_db=active_db,
-        )
-    ) * audible
-    total_weight = active.sum()
-    if float(total_weight) <= 0.0:
-        return None
-    excess = (
-        _stem_frame_power(prediction, frame) - _stem_frame_power(target, frame)
-    ).clamp_min(0.0)
-    ratio = (excess * active).sum() / ((mixture_power * active).sum() + 1e-10)
-    return float(10.0 * torch.log10(ratio.clamp_min(1e-10)))
-
-
-@torch.inference_mode()
 def validate(
-    model: ResonantConvGateSeparator,
+    model: HarmonicSubbandSeparator,
     test_dir: str,
     device: torch.device,
     chunk_size: int,
     overlap: int,
     precision: str,
-    mask_deadzone: float = 0.0,
-) -> tuple[
-    list[float], float | None, float | None, float | None, float | None
-]:
+) -> tuple[list[float], float | None]:
     model.eval()
-    track_dirs = (
-        [
-            os.path.join(test_dir, name)
-            for name in sorted(os.listdir(test_dir))
-            if os.path.isdir(os.path.join(test_dir, name))
-        ]
-        if os.path.isdir(test_dir)
-        else []
-    )
+    track_dirs = [os.path.join(test_dir, n) for n in sorted(os.listdir(test_dir)) if os.path.isdir(os.path.join(test_dir, n))] if os.path.isdir(test_dir) else []
     if not track_dirs:
-        print(f"No validation tracks found under {test_dir!r}.")
-        return [0.0 for _ in STEMS], None, None, None, None
-
-    per_stem_track_scores: list[list[float]] = [[] for _ in STEMS]
-    residue_scores: list[float] = []
-    target_residue_scores: list[float] = []
-    spill_scores: list[float] = []
-    valid_tracks = 0
-    progress = tqdm(track_dirs, desc="Validating", leave=False)
-
-    for track_dir in progress:
+        return [0.0 for _ in STEMS], None
+    per_stem_scores: list[list[float]] = [[] for _ in STEMS]
+    for track_dir in tqdm(track_dirs, desc="Validating", leave=False):
         try:
             resolved = resolve_target_paths(track_dir)
             if resolved is None:
-                raise FileNotFoundError(
-                    "Track does not contain a complete two-stem or MUSDB target set."
-                )
-            targets: list[torch.Tensor] = []
+                continue
+            targets = []
             for stem in STEMS:
-                components: list[torch.Tensor] = []
+                comps = []
                 for path in resolved[stem]:
-                    audio_np, sample_rate = sf.read(
-                        path,
-                        dtype="float32",
-                        always_2d=True,
-                    )
-                    audio = torch.nan_to_num(torch.from_numpy(audio_np.T))
-                    if audio.shape[0] == 1:
-                        audio = audio.repeat(2, 1)
-                    audio = audio[:2]
-                    if sample_rate != model.config.sample_rate:
-                        audio = torchaudio.functional.resample(
-                            audio, sample_rate, model.config.sample_rate
-                        )
-                    components.append(audio)
-                component_length = min(audio.shape[-1] for audio in components)
-                targets.append(
-                    torch.stack(
-                        [audio[..., :component_length] for audio in components]
-                    ).sum(dim=0)
-                )
+                    arr, sr = sf.read(path, dtype="float32", always_2d=True)
+                    a = torch.nan_to_num(torch.from_numpy(arr.T))
+                    a = a.repeat(2, 1) if a.shape[0] == 1 else a[:2]
+                    if sr != model.config.sample_rate:
+                        a = torchaudio.functional.resample(a, sr, model.config.sample_rate)
+                    comps.append(a)
+                cl = min(c.shape[-1] for c in comps)
+                targets.append(torch.stack([c[..., :cl] for c in comps]).sum(dim=0))
+            length = min(t.shape[-1] for t in targets)
+            targets = [t[..., :length].to(device) for t in targets]
+            mix = torch.stack(targets).sum(dim=0)
+            preds = separate_tensor(model, mix, chunk_size, overlap, device, precision, False)
+            for idx, (p, t) in enumerate(zip(preds, targets)):
+                sc = calculate_track_sdr(p, t, chunk_size)
+                if sc is not None:
+                    per_stem_scores[idx].append(sc)
+        except Exception as err:
+            print(f"\nSkipping {track_dir}: {err}")
+    means = [sum(s)/len(s) if s else float("nan") for s in per_stem_scores]
+    flat = [x for s in per_stem_scores for x in s if math.isfinite(x)]
+    return means, sum(flat)/len(flat) if flat else None
 
-            length = min(target.shape[-1] for target in targets)
-            targets = [target[..., :length].to(device) for target in targets]
-            mixture = torch.stack(targets).sum(dim=0)
-            predictions = separate_tensor(
-                model,
-                mixture,
-                chunk_size=chunk_size,
-                overlap=overlap,
-                device=device,
-                precision=precision,
-                show_progress=False,
-                mask_deadzone=mask_deadzone,
-            )
-            scores = [
-                calculate_track_sdr(
-                    pred,
-                    target,
-                    accumulation_samples=chunk_size,
-                )
-                for pred, target in zip(predictions, targets)
-            ]
-            residue = calculate_vocal_residue_db(
-                predictions[0], targets[0], mixture
-            )
-            target_residue = calculate_vocal_residue_db(
-                targets[0], targets[0], mixture
-            )
-            spill = calculate_other_spill_db(
-                predictions[1], targets[1], targets[0], mixture
-            )
-            if residue is not None:
-                residue_scores.append(residue)
-            if target_residue is not None:
-                target_residue_scores.append(target_residue)
-            if spill is not None:
-                spill_scores.append(spill)
-            for index, score in enumerate(scores):
-                if score is not None:
-                    per_stem_track_scores[index].append(score)
-            valid_tracks += 1
-            leak_text = f" | leak: {residue:.1f} dB" if residue is not None else ""
-            if spill is not None:
-                leak_text += f" | spill: {spill:.1f} dB"
-            progress.set_postfix_str(
-                " | ".join(
-                    f"{stem}: {score:.3f}" if score is not None else f"{stem}: inactive"
-                    for stem, score in zip(STEMS, scores)
-                )
-                + leak_text
-            )
-            del predictions, mixture, targets
-        except Exception as error:
-            print(f"\nSkipping {track_dir}: {error}")
 
-    if valid_tracks == 0 or not any(per_stem_track_scores):
-        return [0.0 for _ in STEMS], None, None, None, None
-    means = [
-        sum(scores) / len(scores) if scores else float("nan")
-        for scores in per_stem_track_scores
-    ]
-    all_scores = [
-        score
-        for scores in per_stem_track_scores
-        for score in scores
-        if math.isfinite(score)
-    ]
-    combined = sum(all_scores) / len(all_scores) if all_scores else None
-    residue_mean = (
-        sum(residue_scores) / len(residue_scores) if residue_scores else None
+def compute_wave_loss(
+    est_waves: torch.Tensor,
+    targets_2stem: torch.Tensor,
+    mix_audio: torch.Tensor,
+    loss_module: SeparationLoss,
+    stft_window: torch.Tensor,
+    model_config: ModelConfig,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    # est_waves: [B, 2, 2, L] (other is already derived as mix - vocals in estimate_audio)
+    mix_spec = make_stft(mix_audio, model_config.n_fft, model_config.hop_length, model_config.win_length, stft_window)
+    est_2_audio = est_waves.float()
+    est_2_spec = make_stft(est_2_audio, model_config.n_fft, model_config.hop_length, model_config.win_length, stft_window)
+    return loss_module.compute_from_estimates(
+        est_2_spec, mix_spec, targets_2stem, mix_audio, pred_audio=est_2_audio
     )
-    target_residue_mean = (
-        sum(target_residue_scores) / len(target_residue_scores)
-        if target_residue_scores
-        else None
-    )
-    spill_mean = sum(spill_scores) / len(spill_scores) if spill_scores else None
-    return means, combined, residue_mean, target_residue_mean, spill_mean
 
 
 def train(
-    model: ResonantConvGateSeparator,
+    model: HarmonicSubbandSeparator,
     dataloader: DataLoader,
     optimizer: torch.optim.Optimizer,
     loss_module: SeparationLoss,
@@ -2964,475 +3358,139 @@ def train(
 ) -> None:
     model.to(device)
     loss_module.to(device)
-    scaler = torch.amp.GradScaler(
-        device.type,
-        enabled=device.type == "cuda" and args.precision == "fp16",
-    )
+    scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda" and args.precision == "fp16")
+
     step = 0
     best_sdr = -float("inf")
     avg_loss = 0.0
-    checkpoint_data: dict | None = None
-
+    ckpt_data = None
     if checkpoint_path:
-        checkpoint_data = torch.load(
-            checkpoint_path, map_location="cpu", weights_only=False
-        )
-        saved_config = checkpoint_data.get("model_config")
-        if not model_configs_compatible(saved_config, model.config):
-            raise RuntimeError(
-                "Checkpoint architecture mismatch: saved model_config does not "
-                "match current ModelConfig."
-            )
-        model_state = checkpoint_data.get("model_state_dict", checkpoint_data)
-        report = load_matching_state_dict(model, model_state)
+        ckpt_data = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if not model_configs_compatible(ckpt_data.get("model_config"), model.config):
+            raise RuntimeError("Checkpoint model_config mismatch.")
+        report = load_matching_state_dict(model, ckpt_data.get("model_state_dict", ckpt_data))
         if not report.is_exact:
-            raise RuntimeError(
-                "Checkpoint does not exactly match the model: "
-                f"matched {report.matched}/{report.expected} tensors, "
-                f"{len(report.skipped)} incoming tensors incompatible, "
-                f"{len(report.missing)} required tensors missing."
-            )
-        print(f"Loaded all {report.matched} model tensors from {checkpoint_path}.")
+            raise RuntimeError(f"Checkpoint mismatch: {report.matched}/{report.expected}, missing={report.missing[:4]}")
+        print(f"Loaded {report.matched} model tensors from {checkpoint_path}.")
 
     ema = EMA(model, decay=args.ema_decay)
-
-    if checkpoint_data is not None:
-        if "ema_state_dict" in checkpoint_data:
-            ema_report = ema.load_state_dict(
-                checkpoint_data["ema_state_dict"],
-                updates=int(checkpoint_data.get("ema_updates", 0)),
-            )
-            if not ema_report.is_exact:
-                raise RuntimeError(
-                    "Exact model checkpoint has an incomplete EMA state: "
-                    f"{ema_report.matched}/{ema_report.expected} tensors matched."
-                )
-            print(f"Loaded complete EMA state at update {ema.updates}.")
-
-        step = int(checkpoint_data.get("step", 0))
-        best_sdr = float(checkpoint_data.get("best_sdr", best_sdr))
-        avg_loss = float(checkpoint_data.get("avg_loss", 0.0))
-
-        expected_opt_class = optimizer.__class__.__name__
-        if args.reset_optimizer:
-            print(
-                f"Loaded exact weights; --reset_optimizer starts a fresh "
-                f"{expected_opt_class} while keeping EMA and step={step}."
-            )
-        else:
-            saved_optimizer_class = checkpoint_data.get("optimizer_class")
-            if saved_optimizer_class != expected_opt_class:
-                raise RuntimeError(
-                    f"Checkpoint optimizer is {saved_optimizer_class!r}, expected "
-                    f"{expected_opt_class!r}. Pass --reset_optimizer to switch optimizers."
-                )
-            if "optimizer_state_dict" not in checkpoint_data:
-                raise RuntimeError("Continuation checkpoint has no optimizer state.")
-            optimizer.load_state_dict(checkpoint_data["optimizer_state_dict"])
-            use_fused = device.type == "cuda"
-            for group in optimizer.param_groups:
-                group["lr"] = args.lr
-                if "fused" in group:
-                    group["fused"] = use_fused
-            if use_fused:
-                for st in optimizer.state.values():
-                    if "step" in st and torch.is_tensor(st["step"]):
-                        st["step"] = st["step"].to(device=device)
-            if len(optimizer.param_groups) >= 2:
-                optimizer.param_groups[0]["weight_decay"] = args.weight_decay
-                optimizer.param_groups[1]["weight_decay"] = 0.0
-
-        saved_scaler_state = checkpoint_data.get("scaler_state_dict")
-        if scaler.is_enabled() and saved_scaler_state:
-            scaler.load_state_dict(saved_scaler_state)
-        del checkpoint_data
-        checkpoint_data = None
+    if ckpt_data is not None:
+        if "ema_state_dict" in ckpt_data:
+            ema.load_state_dict(ckpt_data["ema_state_dict"], updates=int(ckpt_data.get("ema_updates", 0)))
+        step = int(ckpt_data.get("step", 0))
+        best_sdr = float(ckpt_data.get("best_sdr", best_sdr))
+        avg_loss = float(ckpt_data.get("avg_loss", 0.0))
+        if not args.reset_optimizer and ckpt_data.get("optimizer_class") == optimizer.__class__.__name__:
+            optimizer.load_state_dict(ckpt_data["optimizer_state_dict"])
+            for g in optimizer.param_groups:
+                g["lr"] = args.lr * g.get("lr_scale", 1.0)
+                if "has_decay" in g:
+                    g["weight_decay"] = args.weight_decay if g["has_decay"] else 0.0
+        if scaler.is_enabled() and ckpt_data.get("scaler_state_dict"):
+            scaler.load_state_dict(ckpt_data["scaler_state_dict"])
+        del ckpt_data
         gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-
-        best_checkpoint = find_best_checkpoint(
-            "best_ckpts",
-            model.config,
-            validation_metric=VALIDATION_METRIC,
-        )
-        best_checkpoint_sdr = (
-            checkpoint_sdr_from_path(best_checkpoint)
-            if best_checkpoint is not None
-            else None
-        )
-        if best_checkpoint_sdr is not None and best_checkpoint_sdr > best_sdr:
-            best_sdr = best_checkpoint_sdr
-            print(
-                f"Recovered newer best SDR {best_sdr:.4f} dB from {best_checkpoint}."
-            )
-        optimizer_status = "Fresh" if args.reset_optimizer else "Resuming"
-        print(
-            f"{optimizer_status} {optimizer.__class__.__name__} at step {step} "
-            f"(lr={args.lr:.2e}, min_lr={args.min_lr:.2e}, warmup={args.warmup_steps}, "
-            f"weight_decay={args.weight_decay:.2e}, grad_accum={args.grad_accumulation})."
-        )
 
     if args.compile:
         model.encoder.compile_layers(mode="default")
-        print(
-            f"Compiled {len(model.encoder.time_layers) + len(model.encoder.freq_layers)} "
-            "Conformer-RoPE axial blocks (FlashAttention + SwiGLU, zero FFT graph breaks)."
-        )
+        print(f"Compiled {2 * model.config.total_stages} Conformer+LogFreqRoPE blocks.")
 
-    warmup_start_step = step if (checkpoint_path is None or args.reset_optimizer) else 0
+    warmup_start = step if (checkpoint_path is None or args.reset_optimizer) else 0
     stft_window = torch.hann_window(model.config.win_length, device=device)
-    optimizer.zero_grad(set_to_none=True)
-    progress = tqdm(
-        initial=step,
-        total=args.max_steps if args.max_steps > 0 else None,
-        dynamic_ncols=True,
-        disable=None,
-        mininterval=0.5,
-        bar_format="{desc} | {n_fmt} steps [{elapsed}, {rate_fmt}{postfix}]",
-    )
-    data_iterator = iter(dataloader)
+    data_iter = iter(dataloader)
     stop_requested = False
 
-    def request_stop(_signum: int, _frame: object) -> None:
+    def req_stop(_s, _f):
         nonlocal stop_requested
         if stop_requested:
             raise KeyboardInterrupt
         stop_requested = True
-        progress.write(
-            "Stop requested; finishing the current optimizer step and saving. "
-            "Press Ctrl+C again to force an immediate exit."
-        )
 
-    previous_sigint_handler = signal.signal(signal.SIGINT, request_stop)
+    prev_sig = signal.signal(signal.SIGINT, req_stop)
+    progress = tqdm(initial=step, total=args.max_steps if args.max_steps > 0 else None, dynamic_ncols=True)
 
     while not stop_requested:
         if args.max_steps > 0 and step >= args.max_steps:
-            progress.write(f"Reached --max_steps={args.max_steps}; finishing training.")
             break
 
         model.train()
-        accumulated_loss_tensor = torch.zeros((), device=device)
-        latest_metrics: dict[str, torch.Tensor] = {}
-        completed_accumulation = True
+        optimizer.zero_grad(set_to_none=True)
+        acc_loss = torch.zeros((), device=device)
+        latest_m: dict[str, torch.Tensor] = {}
+        step_invalid = False
 
-        for _micro_step in range(args.grad_accumulation):
+        for _ in range(args.grad_accumulation):
             try:
-                mixture_audio, target_audio = next(data_iterator)
+                mix_a, t2 = next(data_iter)
             except StopIteration:
-                data_iterator = iter(dataloader)
-                mixture_audio, target_audio = next(data_iterator)
-
-            mixture_audio = mixture_audio.to(device, non_blocking=True)
-            target_audio = target_audio.to(device, non_blocking=True)
-            mixture_spec = make_stft(
-                mixture_audio,
-                n_fft=model.config.n_fft,
-                hop_length=model.config.hop_length,
-                win_length=model.config.win_length,
-                window=stft_window,
-            )
+                data_iter = iter(dataloader)
+                mix_a, t2 = next(data_iter)
+            mix_a = mix_a.to(device, non_blocking=True)
+            t2 = t2.to(device, non_blocking=True)
 
             with autocast_context(device, args.precision):
-                estimates = model.estimate_specs(
-                    mixture_spec, mixture_audio, mask_deadzone=0.0
-                )
-            loss, latest_metrics = loss_module.compute_from_estimates(
-                estimates,
-                mixture_spec,
-                target_audio,
-                mixture_audio,
-            )
-            scaled_loss = loss / args.grad_accumulation
+                est_waves = model.estimate_audio(mix_a)
+            loss, latest_m = compute_wave_loss(est_waves, t2, mix_a, loss_module, stft_window, model.config)
 
             if not torch.isfinite(loss):
-                print(f"Non-finite loss at step {step}; discarding gradients.")
                 optimizer.zero_grad(set_to_none=True)
-                accumulated_loss_tensor.zero_()
-                completed_accumulation = False
+                step_invalid = True
                 break
+            scaler.scale(loss / args.grad_accumulation).backward()
+            acc_loss.add_(loss.detach())
 
-            scaler.scale(scaled_loss).backward()
-            accumulated_loss_tensor.add_(loss.detach())
-            del estimates, loss, scaled_loss
-
-        if not completed_accumulation:
+        if step_invalid:
+            scaler.update()
             continue
 
         scaler.unscale_(optimizer)
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            model.parameters(), args.grad_clip, error_if_nonfinite=False
-        )
-        if not torch.isfinite(grad_norm):
-            print(f"Non-finite gradient norm at step {step}; skipping optimizer step.")
+        gn = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=False)
+        if not torch.isfinite(gn):
             optimizer.zero_grad(set_to_none=True)
             scaler.update()
             continue
 
-        current_lr = compute_scheduled_lr(
-            step=step,
-            warmup_start_step=warmup_start_step,
-            max_steps=args.max_steps,
-            base_lr=args.lr,
-            min_lr=args.min_lr,
-            warmup_steps=args.warmup_steps,
-        )
-        for group in optimizer.param_groups:
-            group["lr"] = current_lr
-
+        lr_horizon = args.max_steps if args.max_steps > 0 else getattr(args, "lr_decay_steps", 0)
+        cur_lr = compute_scheduled_lr(step, warmup_start, lr_horizon, args.lr, args.min_lr, args.warmup_steps)
+        for g in optimizer.param_groups:
+            g["lr"] = cur_lr * g.get("lr_scale", 1.0)
         scaler.step(optimizer)
         scaler.update()
-        optimizer.zero_grad(set_to_none=True)
         ema.update()
-
         step += 1
-        accumulated_loss = float(
-            accumulated_loss_tensor.div_(args.grad_accumulation)
-        )
-        avg_loss = (
-            accumulated_loss
-            if step == 1
-            else 0.995 * avg_loss + 0.005 * accumulated_loss
-        )
-        progress.set_description(
-            f"Step {step} | loss {accumulated_loss:.4f} | avg {avg_loss:.4f} "
-            f"| lr {current_lr:.2e} | grad {float(grad_norm):.2f} "
-            f"| best {best_sdr:.4f}",
-            refresh=False,
-        )
-        if latest_metrics:
-            (
-                wave,
-                main_stft,
-                mrstft,
-                vocal_db,
-                mask_mag,
-                residue_wave,
-                residue_mask,
-            ) = torch.stack(
-                (
-                    latest_metrics["wave"],
-                    latest_metrics["main_stft"],
-                    latest_metrics["mrstft"],
-                    latest_metrics["vocal_level_db"],
-                    latest_metrics["vocal_mask_mag"],
-                    latest_metrics["silence_wave"],
-                    latest_metrics["silence_mask"],
-                )
-            ).float().cpu().tolist()
+        lv = float(acc_loss / args.grad_accumulation)
+        avg_loss = lv if step == 1 else 0.995 * avg_loss + 0.005 * lv
+        progress.set_description(f"Step {step} | loss {lv:.4f} | avg {avg_loss:.4f} | lr {cur_lr:.2e} | best {best_sdr:.4f}", refresh=False)
+        if latest_m:
             progress.set_postfix(
-                wave=f"{wave:.3f}",
-                stft=f"{main_stft:.3f}",
-                mr=f"{mrstft:.3f}",
-                vdb=f"{vocal_db:+.1f}",
-                vmask=f"{mask_mag:.3f}",
-                sil=f"{residue_wave:.3f}/{residue_mask:.3f}",
+                wave=f"{float(latest_m.get('wave', 0.0)):.3f}",
+                mr=f"{float(latest_m.get('mrstft', 0.0)):.3f}",
                 refresh=False,
             )
         progress.update(1)
 
         if step % args.checkpoint_steps == 0:
-            regular_path = f"ckpts/checkpoint_step_{step}.pt"
-            save_checkpoint(
-                regular_path,
-                model,
-                ema,
-                optimizer,
-                scaler,
-                step,
-                best_sdr,
-                avg_loss,
-            )
+            reg = f"ckpts/checkpoint_step_{step}.pt"
+            save_checkpoint(reg, model, ema, optimizer, scaler, step, best_sdr, avg_loss)
             prune_old_checkpoints("ckpts", keep=3, config=model.config)
-
             with ema.average_parameters():
-                compiler_context = (
-                    torch.compiler.set_stance("force_eager")
-                    if args.compile and hasattr(torch.compiler, "set_stance")
-                    else contextlib.nullcontext()
+                scores, comb = validate(
+                    model, args.test_dir, device, args.segment_samples, args.inference_overlap, args.precision
                 )
-                with compiler_context:
-                    (
-                        stem_scores,
-                        combined_sdr,
-                        vocal_residue_db,
-                        target_residue_db,
-                        other_spill_db,
-                    ) = validate(
-                        model,
-                        args.test_dir,
-                        device,
-                        chunk_size=args.segment_samples,
-                        overlap=args.inference_overlap,
-                        precision=args.precision,
-                        mask_deadzone=0.0,
-                    )
-
-            previous_best = best_sdr
-            improved = combined_sdr is not None and combined_sdr > previous_best
-            if combined_sdr is None:
-                print("\nValidation produced no valid tracks; best SDR was not changed.")
-            else:
-                score_text = ", ".join(
-                    f"{stem}: {score:.4f} dB"
-                    for stem, score in zip(STEMS, stem_scores)
-                )
-                residue_text = (
-                    f", vocal residue: {vocal_residue_db:.1f} dB"
-                    if vocal_residue_db is not None
-                    else ""
-                )
-                if target_residue_db is not None:
-                    residue_text += f" (target {target_residue_db:.1f} dB)"
-                if other_spill_db is not None:
-                    residue_text += f", instrumental spill: {other_spill_db:.1f} dB"
-                print(
-                    f"\nValidation step {step} "
-                    f"(EMA, mean full-track SDR): "
-                    f"{score_text}, combined: {combined_sdr:.4f} dB"
-                    f"{residue_text}"
-                )
-                if improved:
-                    best_sdr = combined_sdr
-
-            if improved:
-                save_checkpoint(
-                    regular_path,
-                    model,
-                    ema,
-                    optimizer,
-                    scaler,
-                    step,
-                    best_sdr,
-                    avg_loss,
-                )
-
-            if improved and combined_sdr is not None:
-                best_path = (
-                    f"best_ckpts/checkpoint_step_{step}_sdr_{combined_sdr:.4f}.pt"
-                )
-                save_checkpoint(
-                    best_path,
-                    model,
-                    ema,
-                    optimizer,
-                    scaler,
-                    step,
-                    best_sdr,
-                    avg_loss,
-                    extra_metrics={
-                        "vocal_residue_db": vocal_residue_db,
-                        "target_residue_db": target_residue_db,
-                        "other_spill_db": other_spill_db,
-                        "mask_deadzone": args.mask_deadzone,
-                    },
-                )
-                prune_old_checkpoints(
-                    "best_ckpts", keep=2, config=model.config, by_sdr=True
-                )
-                print(f"New best checkpoint: {best_path}\n")
-            elif combined_sdr is not None:
-                print(f"Best combined SDR remains {best_sdr:.4f} dB.\n")
-            gc.collect()
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
+            if comb is not None:
+                print(f"\nVal step {step}: vocals={scores[0]:.4f}, other={scores[1]:.4f}, combined={comb:.4f} dB")
+                if comb > best_sdr:
+                    best_sdr = comb
+                    best_p = f"best_ckpts/checkpoint_step_{step}_sdr_{comb:.4f}.pt"
+                    save_checkpoint(best_p, model, ema, optimizer, scaler, step, best_sdr, avg_loss)
+                    prune_old_checkpoints("best_ckpts", keep=2, config=model.config, by_sdr=True)
+                    print(f"New best: {best_p}")
 
     progress.close()
-    signal.signal(signal.SIGINT, previous_sigint_handler)
-    try:
-        if "data_iterator" in locals() and hasattr(data_iterator, "_shutdown_workers"):
-            data_iterator._shutdown_workers()
-    except Exception:
-        pass
-    try:
-        del data_iterator
-    except Exception:
-        pass
-    gc.collect()
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+    signal.signal(signal.SIGINT, prev_sig)
     if step > 0:
-        stopped_path = f"ckpts/checkpoint_step_{step}.pt"
-        save_checkpoint(
-            stopped_path,
-            model,
-            ema,
-            optimizer,
-            scaler,
-            step,
-            best_sdr,
-            avg_loss,
-        )
+        save_checkpoint(f"ckpts/checkpoint_step_{step}.pt", model, ema, optimizer, scaler, step, best_sdr, avg_loss)
         prune_old_checkpoints("ckpts", keep=3, config=model.config)
-        print(f"Training stopped cleanly; checkpoint saved to {stopped_path}.")
-
-
-def model_config_from_args(args: argparse.Namespace) -> ModelConfig:
-    return ModelConfig(
-        sample_rate=args.sample_rate,
-        n_fft=args.n_fft,
-        hop_length=args.hop_length,
-        win_length=args.win_length,
-        audio_channels=2,
-        num_stems=len(STEMS),
-        num_bands=124,
-        dim=args.model_dim,
-        depth=args.depth,
-        num_heads=args.num_heads,
-        ffn_mult=args.ffn_mult,
-        dropout=args.dropout,
-        drop_path=args.drop_path,
-        use_checkpoint=args.ckpt,
-    )
-
-
-def inspect_checkpoint_config(
-    checkpoint_path: str,
-    fallback: ModelConfig,
-) -> ModelConfig:
-    checkpoint_data = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    try:
-        saved_stems = tuple(checkpoint_data.get("stems", STEMS))
-        if saved_stems != STEMS:
-            raise ValueError(
-                f"Checkpoint stems {saved_stems} do not match this script's STEMS {STEMS}."
-            )
-        config_data = checkpoint_data.get("model_config")
-        if not config_data:
-            return fallback
-        valid_fields = ModelConfig.__dataclass_fields__.keys()
-        filtered = {
-            key: value for key, value in config_data.items() if key in valid_fields
-        }
-        return ModelConfig(**filtered)
-    finally:
-        del checkpoint_data
-        gc.collect()
-
-
-def load_inference_weights(
-    model: ResonantConvGateSeparator,
-    checkpoint_path: str,
-) -> None:
-    checkpoint_data = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    try:
-        state = checkpoint_data.get("ema_state_dict") or checkpoint_data.get(
-            "model_state_dict"
-        )
-        if state is None:
-            state = checkpoint_data
-        report = load_matching_state_dict(model, state)
-        if not report.is_exact:
-            raise RuntimeError(
-                "Checkpoint architecture mismatch: "
-                f"loaded {report.matched}/{report.expected} required tensors; "
-                f"{len(report.skipped)} incoming tensors were incompatible and "
-                f"{len(report.missing)} required tensors were missing."
-            )
-        print(f"Loaded EMA/model weights from {checkpoint_path}.")
-    finally:
-        del checkpoint_data
-        gc.collect()
 
 
 def read_input_audio(path: str, sample_rate: int) -> torch.Tensor:
@@ -3449,151 +3507,89 @@ def read_input_audio(path: str, sample_rate: int) -> torch.Tensor:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="124-band Conformer-RoPE MVSEP Separator"
+    p = argparse.ArgumentParser(
+        description="Harmonic Multi-Rate Subband Conformer + LogFreqRoPE + 2x2 Stereo cDF + PupuM2D-Huge"
     )
-    mode = parser.add_mutually_exclusive_group(required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--train", action="store_true")
     mode.add_argument("--infer", action="store_true")
 
-    parser.add_argument("--data_dirs", type=str, default="train1,train2")
-    parser.add_argument("--data_weights", type=str, default="1,1")
-    parser.add_argument("--data_dir", type=str, default=None)
-    parser.add_argument("--test_dir", type=str, default="test")
-    parser.add_argument("--input_file", type=str, default=None)
-    parser.add_argument("--output_dir", type=str, default="outputs")
-    parser.add_argument("--checkpoint_path", type=str, default=None)
-    parser.add_argument("--latest", action="store_true")
-    parser.add_argument("--reset_optimizer", action="store_true")
-    parser.add_argument("--fresh", action="store_true")
+    p.add_argument("--data_dirs", type=str, default="train1,train2")
+    p.add_argument("--data_weights", type=str, default="1,1")
+    p.add_argument("--data_dir", type=str, default=None)
 
-    parser.add_argument("--sample_rate", type=int, default=44_100)
-    parser.add_argument("--n_fft", type=int, default=4096)
-    parser.add_argument("--hop_length", type=int, default=512)
-    parser.add_argument("--win_length", type=int, default=4096)
-    parser.add_argument("--segment_seconds", type=float, default=8.0)
-    parser.add_argument(
-        "--inference_overlap_seconds",
-        type=float,
-        default=None,
-        help="Inference/validation overlap in seconds (default: 0.75 * --segment_seconds).",
+    p.add_argument(
+        "--use_pupum2d",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-download and condition on frozen PupuM2D-Huge from Hugging Face for training and inference.",
     )
-    parser.add_argument("--model_dim", type=int, default=256)
-    parser.add_argument("--depth", type=int, default=12)
-    parser.add_argument(
-        "--num_heads",
-        type=int,
-        default=None,
-        help="Attention heads (default: model_dim // 32 for 32-d FlashAttention heads).",
-    )
-    parser.add_argument("--ffn_mult", type=float, default=3.0)
-    parser.add_argument("--dropout", type=float, default=0.0)
-    parser.add_argument("--drop_path", type=float, default=0.08)
-    parser.add_argument(
-        "--ckpt", action=argparse.BooleanOptionalAction, default=True
-    )
-    parser.add_argument("--compile", action="store_true")
+    p.add_argument("--pupum2d_repo", type=str, default=PUPUM2D_DEFAULT_REPO)
+    p.add_argument("--pupum2d_subdir", type=str, default=PUPUM2D_DEFAULT_SUBDIR)
+    p.add_argument("--pupum2d_dir", type=str, default="pretrained/PupuM2D")
+    p.add_argument("--pupum2d_branch", choices=("student", "teacher"), default="student")
+    p.add_argument("--pupum2d_pool_channels", type=int, default=128)
+    p.add_argument("--pupum2d_device", type=str, default="", help="Optional separate device for frozen PupuM2D (e.g. cuda:1).")
 
-    parser.add_argument(
-        "--max_steps",
-        type=int,
-        default=0,
-        help="Total optimizer steps (0 = infinite/open-ended).",
-    )
-    parser.add_argument("--batch_size", type=int, default=1)
-    parser.add_argument("--grad_accumulation", type=int, default=1)
-    parser.add_argument("--num_workers", type=int, default=8)
-    parser.add_argument("--dataset_size", type=int, default=50_000)
-    parser.add_argument("--remix_probability", type=float, default=0.75)
-    parser.add_argument("--checkpoint_steps", type=int, default=8_000)
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--min_lr", type=float, default=5e-6)
-    parser.add_argument("--warmup_steps", type=int, default=500)
-    parser.add_argument("--weight_decay", type=float, default=1e-2)
-    parser.add_argument("--grad_clip", type=float, default=1.0)
-    parser.add_argument("--ema_decay", type=float, default=0.9996)
-    parser.add_argument(
-        "--precision", choices=("bf16", "fp16", "fp32"), default="bf16"
-    )
-    parser.add_argument(
-        "--mask_deadzone",
-        type=float,
-        default=0.0,
-        help=(
-            "Optional inference soft-threshold on estimated vocal magnitude relative "
-            "to mixture. Default 0.0 avoids active-bin shrinkage and preserves max SDR."
-        ),
-    )
-    parser.add_argument("--silence_weight", type=float, default=0.025)
-    parser.add_argument("--mask_silence_weight", type=float, default=0.025)
-    parser.add_argument("--silence_margin", type=float, default=1.5)
-    parser.add_argument("--silence_floor_db", type=float, default=-65.0)
-    parser.add_argument("--silence_active_db", type=float, default=-54.0)
-    parser.add_argument("--sdr_weight", type=float, default=0.20)
-    parser.add_argument("--seed", type=int, default=1337)
-    return parser
+    p.add_argument("--test_dir", type=str, default="test")
+    p.add_argument("--input_file", type=str, default=None)
+    p.add_argument("--output_dir", type=str, default="outputs")
+    p.add_argument("--checkpoint_path", type=str, default=None)
+    p.add_argument("--latest", action="store_true")
+    p.add_argument("--reset_optimizer", action="store_true")
+    p.add_argument("--fresh", action="store_true")
 
+    p.add_argument("--sample_rate", type=int, default=44_100)
+    p.add_argument("--segment_seconds", type=float, default=6.0)
+    p.add_argument("--inference_overlap_seconds", type=float, default=None)
 
-def validate_runtime_args(args: argparse.Namespace) -> None:
-    if args.num_heads is None:
-        args.num_heads = (
-            max(1, args.model_dim // 32) if args.model_dim % 32 == 0 else 8
-        )
-    positive_integer_fields = (
-        "batch_size",
-        "grad_accumulation",
-        "dataset_size",
-        "checkpoint_steps",
-        "num_heads",
-    )
-    for field in positive_integer_fields:
-        if getattr(args, field) <= 0:
-            raise ValueError(f"--{field} must be positive.")
-    if args.num_workers < 0:
-        raise ValueError("--num_workers cannot be negative.")
-    if args.max_steps < 0:
-        raise ValueError("--max_steps cannot be negative.")
-    if not 0.0 <= args.drop_path < 1.0:
-        raise ValueError("--drop_path must be in [0, 1).")
-    if args.ffn_mult <= 0.0:
-        raise ValueError("--ffn_mult must be positive.")
-    if args.grad_clip <= 0.0:
-        raise ValueError("--grad_clip must be positive.")
-    if args.lr <= 0.0:
-        raise ValueError("--lr must be positive.")
-    if not 0.0 <= args.min_lr <= args.lr:
-        raise ValueError("--min_lr must be in [0, --lr].")
-    if args.warmup_steps < 0:
-        raise ValueError("--warmup_steps cannot be negative.")
-    if args.weight_decay < 0.0:
-        raise ValueError("--weight_decay cannot be negative.")
-    if not 0.0 <= args.remix_probability <= 1.0:
-        raise ValueError("--remix_probability must be in [0, 1].")
-    if not 0.0 <= args.ema_decay < 1.0:
-        raise ValueError("--ema_decay must be in [0, 1).")
-    if args.segment_seconds <= 0.0:
-        raise ValueError("--segment_seconds must be positive.")
-    if args.inference_overlap_seconds is None:
-        args.inference_overlap_seconds = 0.75 * args.segment_seconds
-    if args.inference_overlap_seconds < 0.0:
-        raise ValueError("--inference_overlap_seconds cannot be negative.")
-    if args.dataset_size < args.batch_size:
-        raise ValueError("--dataset_size must be at least --batch_size.")
-    if args.mask_deadzone < 0.0 or args.mask_deadzone >= 1.0:
-        raise ValueError("--mask_deadzone must be in [0, 1).")
-    if args.silence_weight < 0.0 or args.mask_silence_weight < 0.0:
-        raise ValueError("Silence loss weights cannot be negative.")
-    if args.sdr_weight < 0.0:
-        raise ValueError("--sdr_weight cannot be negative.")
-    if args.silence_floor_db >= args.silence_active_db:
-        raise ValueError(
-            "--silence_floor_db must be below --silence_active_db."
-        )
+    p.add_argument("--model_dim", type=int, default=384)
+    p.add_argument("--entry_depth", type=int, default=2)
+    p.add_argument("--bottleneck_depth", type=int, default=4)
+    p.add_argument("--exit_depth", type=int, default=2)
+    p.add_argument("--coarse_factor", type=int, default=4)
+    p.add_argument("--num_heads", type=int, default=8)
+    p.add_argument("--ffn_mult", type=float, default=4.0)
+    p.add_argument("--sfc_dim", type=int, default=160)
+    p.add_argument("--sfc_heads", type=int, default=8)
+    p.add_argument("--sfc_chunk_rows", type=int, default=256)
+    p.add_argument("--cdf_f", type=int, default=3)
+    p.add_argument("--cdf_t", type=int, default=3)
+    p.add_argument("--memory_tokens", type=int, default=16)
+
+    p.add_argument("--dropout", type=float, default=0.0)
+    p.add_argument("--drop_path", type=float, default=0.0)
+    p.add_argument("--ckpt", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--compile", action="store_true")
+
+    p.add_argument("--max_steps", type=int, default=0, help="0 = no step cap (train forever until Ctrl-C).")
+    p.add_argument("--batch_size", type=int, default=1)
+    p.add_argument("--grad_accumulation", type=int, default=1)
+    p.add_argument("--num_workers", type=int, default=8)
+    p.add_argument("--dataset_size", type=int, default=50_000)
+    p.add_argument("--remix_probability", type=float, default=0.5)
+    p.add_argument("--checkpoint_steps", type=int, default=8_000)
+
+    p.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--min_lr", type=float, default=4e-5)
+    p.add_argument("--lr_decay_steps", type=int, default=200_000, help="Cosine decay horizon when --max_steps 0 (holds at min_lr after; 0 = constant LR).")
+    p.add_argument("--adamw_lr_scale", type=float, default=0.5)
+    p.add_argument("--warmup_steps", type=int, default=500)
+    p.add_argument("--weight_decay", type=float, default=1e-2)
+    p.add_argument("--grad_clip", type=float, default=1.0)
+    p.add_argument("--ema_decay", type=float, default=0.9995)
+    p.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
+    p.add_argument("--seed", type=int, default=1337)
+    return p
 
 
 def main() -> None:
     args = build_parser().parse_args()
-    validate_runtime_args(args)
+    if args.inference_overlap_seconds is None:
+        args.inference_overlap_seconds = 0.75 * args.segment_seconds
+    args.segment_samples = int(round(args.segment_seconds * args.sample_rate))
+    args.inference_overlap = int(round(args.inference_overlap_seconds * args.sample_rate))
     os.makedirs("ckpts", exist_ok=True)
     os.makedirs("best_ckpts", exist_ok=True)
     os.makedirs(args.output_dir, exist_ok=True)
@@ -3604,155 +3600,106 @@ def main() -> None:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    args.segment_samples = int(round(args.segment_seconds * args.sample_rate))
-    args.inference_overlap = int(
-        round(args.inference_overlap_seconds * args.sample_rate)
+    config = ModelConfig(
+        sample_rate=args.sample_rate,
+        dim=args.model_dim,
+        entry_depth=args.entry_depth,
+        bottleneck_depth=args.bottleneck_depth,
+        exit_depth=args.exit_depth,
+        coarse_factor=args.coarse_factor,
+        num_heads=args.num_heads,
+        ffn_mult=args.ffn_mult,
+        dropout=args.dropout,
+        drop_path=args.drop_path,
+        use_checkpoint=args.ckpt,
+        sfc_dim=args.sfc_dim,
+        sfc_heads=args.sfc_heads,
+        sfc_chunk_rows=args.sfc_chunk_rows,
+        cdf_f=args.cdf_f,
+        cdf_t=args.cdf_t,
+        memory_tokens=args.memory_tokens,
+        use_pupum2d=bool(args.use_pupum2d),
+        pupum2d_repo=args.pupum2d_repo,
+        pupum2d_subdir=args.pupum2d_subdir,
+        pupum2d_dir=args.pupum2d_dir,
+        pupum2d_branch=args.pupum2d_branch,
+        pupum2d_pool_channels=args.pupum2d_pool_channels,
+        pupum2d_device=args.pupum2d_device,
+        cond_in_dim=8 * args.pupum2d_pool_channels,
+        cond_num_layers=33,
     )
-    if args.segment_samples < args.win_length:
-        raise ValueError(
-            "Training/inference segments must contain at least one full STFT window."
-        )
-    if args.inference_overlap >= args.segment_samples:
-        raise ValueError("Inference overlap must be smaller than the segment length.")
 
-    config = model_config_from_args(args)
-    checkpoint_path = args.checkpoint_path
-    if checkpoint_path is None:
+    ckpt_path = args.checkpoint_path
+    if ckpt_path is None:
         if args.train and not args.fresh:
-            checkpoint_path = find_latest_compatible_checkpoint(config, "ckpts")
-            if checkpoint_path is None and find_latest_checkpoint("ckpts") is not None:
-                print(
-                    f"No compatible v{CHECKPOINT_FORMAT_VERSION} auto-resume checkpoint "
-                    "was found in ckpts/. Starting fresh run of the new architecture."
-                )
-            elif checkpoint_path is not None:
-                print(
-                    f"Auto-resuming training from {checkpoint_path}. "
-                    "Use --fresh to start a new run instead."
-                )
+            ckpt_path = find_latest_compatible_checkpoint(config, "ckpts")
         elif args.infer:
-            checkpoint_path = (
-                find_latest_compatible_checkpoint(config, "ckpts")
-                if args.latest
-                else find_best_checkpoint("best_ckpts", config)
-            )
+            ckpt_path = find_latest_compatible_checkpoint(config, "ckpts") if args.latest else find_best_checkpoint("best_ckpts", config)
 
-    # Offset RNG seed by resumed step so auto-resumed runs never replay step-0 data
-    resume_step = peek_checkpoint_step(checkpoint_path) if args.train else 0
-    effective_seed = (args.seed + resume_step * 100_003) % (2**31 - 1)
-    seed_everything(effective_seed)
+    preloaded_ckpt = None
+    if args.infer:
+        if not args.input_file or not ckpt_path:
+            raise ValueError("--input_file and a valid checkpoint are required for --infer.")
+        preloaded_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        saved_cfg = preloaded_ckpt.get("model_config") if isinstance(preloaded_ckpt, dict) else None
+        if isinstance(saved_cfg, dict) and args.checkpoint_path is not None:
+            merged = asdict(config)
+            for k, v in saved_cfg.items():
+                if k in merged and k not in RUNTIME_CONFIG_FIELDS:
+                    merged[k] = v
+            config = ModelConfig(**merged)
 
-    if args.infer and checkpoint_path:
-        config = inspect_checkpoint_config(checkpoint_path, config)
-        args.segment_samples = int(round(args.segment_seconds * config.sample_rate))
-        args.inference_overlap = int(
-            round(args.inference_overlap_seconds * config.sample_rate)
-        )
-        if args.segment_samples < config.win_length:
-            raise ValueError(
-                "Inference segment must contain at least one checkpoint STFT window."
-            )
-        if args.inference_overlap >= args.segment_samples:
-            raise ValueError("Inference overlap must be smaller than segment length.")
+    resume_step = peek_checkpoint_step(ckpt_path) if args.train else 0
+    eff_seed = (args.seed + resume_step * 100_003) % (2**31 - 1)
+    seed_everything(eff_seed)
 
-    if device.type == "cuda" and args.precision == "bf16":
-        if not torch.cuda.is_bf16_supported():
-            print("CUDA device lacks BF16 support; falling back to FP16.")
-            args.precision = "fp16"
+    model = HarmonicSubbandSeparator(config)
+    if config.use_pupum2d:
+        model.attach_ssl_encoder(load_frozen_pupum2d(config, device))
+        cond_label = f"frozen PupuM2D({config.pupum2d_subdir}, branch={config.pupum2d_branch})"
+    else:
+        cond_label = "none"
 
-    model = ResonantConvGateSeparator(config)
-    parameter_count = sum(parameter.numel() for parameter in model.parameters())
-    encoder_count = sum(
-        parameter.numel() for parameter in model.encoder.parameters()
-    )
-    mask_count = sum(
-        parameter.numel() for parameter in model.mask_head.parameters()
+    n_tot = sum(p.numel() for p in model.parameters())
+    n_adapt = (
+        sum(p.numel() for p in model.encoder.ssl_adapters.parameters())
+        if model.encoder.ssl_adapters is not None
+        else 0
     )
     print(
-        f"124-band Conformer-RoPE parameters: "
-        f"{parameter_count / 1e6:.2f}M (encoder: {encoder_count / 1e6:.2f}M, "
-        f"mask head: {mask_count / 1e6:.2f}M)"
+        f"Harmonic Subband Conformer ({config.total_bands} bands, {config.cdf_f}x{config.cdf_t} 2x2 cDF, "
+        f"{config.entry_depth}+{config.bottleneck_depth}+{config.exit_depth} two-rate stages, "
+        f"cond={cond_label}): "
+        f"{n_tot/1e6:.2f}M trainable params (separator {(n_tot-n_adapt)/1e6:.2f}M + adapters {n_adapt/1e6:.2f}M; "
+        f"frozen encoder excluded from checkpoints/EMA/optimizer)"
     )
 
     if args.train:
-        if checkpoint_path:
-            print(f"Checkpoint selected: {checkpoint_path} (RNG seed offset by step {resume_step})")
         dataset = build_training_dataset(args, config)
-        generator = torch.Generator()
-        generator.manual_seed(effective_seed)
-        use_pin_memory = device.type == "cuda"
-        use_persistent = args.num_workers > 0
-        dataloader = DataLoader(
-            dataset,
-            batch_size=args.batch_size,
-            shuffle=True,
-            num_workers=args.num_workers,
-            pin_memory=use_pin_memory,
-            persistent_workers=use_persistent,
-            prefetch_factor=2 if args.num_workers > 0 else None,
-            worker_init_fn=training_worker_init,
-            generator=generator,
-            drop_last=True,
-        )
+        loader = make_training_dataloader(dataset, args, device, eff_seed)
         model.to(device)
-        optimizer = build_optimizer(
-            model,
-            lr=args.lr,
-            weight_decay=args.weight_decay,
-            fused=(device.type == "cuda"),
-        )
-        loss_module = SeparationLoss(
-            config,
-            LossConfig(
-                sdr_weight=args.sdr_weight,
-                silence_weight=args.silence_weight,
-                mask_silence_weight=args.mask_silence_weight,
-                silence_margin=args.silence_margin,
-                silence_floor_db=args.silence_floor_db,
-                silence_active_db=args.silence_active_db,
-            ),
-        )
-        train(
-            model,
-            dataloader,
-            optimizer,
-            loss_module,
-            device,
-            args,
-            checkpoint_path,
-        )
+        opt = build_optimizer(model, args.optimizer, args.lr, args.weight_decay, device.type == "cuda", args.adamw_lr_scale)
+        loss_mod = SeparationLoss(config, LossConfig())
+        train(model, loader, opt, loss_mod, device, args, ckpt_path)
         return
 
-    if not args.input_file:
-        raise ValueError("--input_file is required for inference.")
-    if not checkpoint_path:
-        raise FileNotFoundError("No checkpoint was supplied or found.")
-
-    load_inference_weights(model, checkpoint_path)
+    ckpt = preloaded_ckpt
+    if "model_state_dict" in ckpt:
+        load_matching_state_dict(model, ckpt["model_state_dict"])
+        if "ema_state_dict" in ckpt:
+            load_matching_state_dict(model, ckpt["ema_state_dict"])
+    else:
+        load_matching_state_dict(model, ckpt.get("ema_state_dict") or ckpt)
     model.to(device).eval()
-    if args.compile:
-        model.encoder.compile_layers(mode="default")
-    mixture = read_input_audio(args.input_file, config.sample_rate)
-    predictions = separate_tensor(
-        model,
-        mixture,
-        chunk_size=args.segment_samples,
-        overlap=args.inference_overlap,
-        device=device,
-        precision=args.precision,
-        show_progress=True,
-        mask_deadzone=args.mask_deadzone,
+    mix = read_input_audio(args.input_file, config.sample_rate)
+    preds = separate_tensor(
+        model, mix, args.segment_samples, args.inference_overlap, device, args.precision, True
     )
-    input_prefix = Path(args.input_file).stem
-    for stem, prediction in zip(STEMS, predictions):
-        output_path = os.path.join(args.output_dir, f"{input_prefix}_{stem}.wav")
-        sf.write(
-            output_path,
-            prediction.cpu().numpy().T,
-            config.sample_rate,
-            subtype="FLOAT",
-        )
-        print(f"Saved {output_path}")
+    prefix = Path(args.input_file).stem
+    for s_name, audio in zip(STEMS, preds):
+        out_p = os.path.join(args.output_dir, f"{prefix}_{s_name}.wav")
+        sf.write(out_p, audio.cpu().numpy().T, config.sample_rate, subtype="FLOAT")
+        print(f"Saved {out_p}")
 
 
 if __name__ == "__main__":
