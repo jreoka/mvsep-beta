@@ -582,7 +582,7 @@ class ConformerBlock(nn.Module):
             q.transpose(1, 2),
             k.transpose(1, 2),
             v.transpose(1, 2),
-            dropout_p=self.dropout if self.training else 0.0,
+            dropout_p=self.dropout if (self.dropout > 0.0 and self.training) else 0.0,
         )
         attn = attn.transpose(1, 2).reshape(batch_eff, seq_len, dim)
         x = x + self.drop(self.attn_out(attn))
@@ -800,6 +800,13 @@ class TwoRateHarmonicBackbone(nn.Module):
             self.ssl_adapters = None
 
     def compile_layers(self, mode: str = "default") -> None:
+        # All 16 ConformerBlocks share one forward code object across 4 fixed shapes
+        # (fine/coarse x time/freq), two RoPE types, and train/checkpoint/eval grad modes.
+        dynamo_cfg = torch._dynamo.config
+        if hasattr(dynamo_cfg, "recompile_limit"):
+            dynamo_cfg.recompile_limit = max(dynamo_cfg.recompile_limit, 32)
+        elif hasattr(dynamo_cfg, "cache_size_limit"):
+            dynamo_cfg.cache_size_limit = max(dynamo_cfg.cache_size_limit, 32)
         for grp in (
             self.entry_time, self.entry_freq,
             self.bottle_time, self.bottle_freq,
@@ -3214,7 +3221,7 @@ def autocast_context(device: torch.device, precision: str):
     return torch.autocast(device_type="cuda", dtype=dtype)
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def separate_tensor(
     model: HarmonicSubbandSeparator,
     mixture: torch.Tensor,
@@ -3284,7 +3291,7 @@ def calculate_track_sdr(
     return score if math.isfinite(score) else None
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def validate(
     model: HarmonicSubbandSeparator,
     test_dir: str,
