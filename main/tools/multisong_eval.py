@@ -7,7 +7,7 @@ import re
 import sys
 import tempfile
 import zipfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -130,14 +130,7 @@ def _checkpoint_step_from_name(path: Path) -> int:
 
 
 def _default_model_config(mvsep: Any) -> Any:
-    try:
-        return mvsep.ModelConfig(use_checkpoint=False)
-    except ValueError:
-        default_dim = int(
-            mvsep.ModelConfig.__dataclass_fields__["dim"].default
-        )
-        num_heads = max(1, default_dim // 32) if default_dim % 32 == 0 else 8
-        return mvsep.ModelConfig(num_heads=num_heads, use_checkpoint=False)
+    return mvsep.ModelConfig(use_checkpoint=False)
 
 
 def checkpoint_matches_current_architecture(path: Path, mvsep: Any) -> bool:
@@ -156,10 +149,9 @@ def checkpoint_matches_current_architecture(path: Path, mvsep: Any) -> bool:
             return False
 
         # Mirror mvsep's own checkpoint pickers: require at least the current
-        # CHECKPOINT_FORMAT_VERSION (v1+ for bs124_conformer_rope_mask_v1)
-        # as well as a valid ModelConfig and exact ResonantConvGateSeparator
-        # state-dict match so stale checkpoints are skipped during auto-selection
-        # rather than failing inside load_inference_weights.
+        # CHECKPOINT_FORMAT_VERSION as well as a valid ModelConfig and exact
+        # HarmonicSubbandSeparator state-dict match so stale checkpoints are
+        # skipped during auto-selection rather than failing during weight load.
         expected_format = getattr(mvsep, "CHECKPOINT_FORMAT_VERSION", None)
         if (
             expected_format is not None
@@ -169,8 +161,6 @@ def checkpoint_matches_current_architecture(path: Path, mvsep: Any) -> bool:
 
         expected = _default_model_config(mvsep)
         if config.get("architecture") != expected.architecture:
-            return False
-        if config.get("num_bands", expected.num_bands) != expected.num_bands:
             return False
         if tuple(data.get("stems", ())) != tuple(mvsep.STEMS):
             return False
@@ -194,10 +184,7 @@ def checkpoint_matches_current_architecture(path: Path, mvsep: Any) -> bool:
         except (TypeError, ValueError):
             return False
 
-        if parsed_config.hop_length % 64 != 0:
-            return False
-
-        probe_model = mvsep.ResonantConvGateSeparator(parsed_config)
+        probe_model = mvsep.HarmonicSubbandSeparator(parsed_config)
         expected_state = probe_model.state_dict()
         incoming_state = mvsep.clean_state_dict(state)
         if len(incoming_state) != len(expected_state):
@@ -269,6 +256,37 @@ def resolve_checkpoint(args: argparse.Namespace, main_dir: Path, mvsep: Any) -> 
     )
 
 
+def _config_from_checkpoint(
+    checkpoint_data: Any,
+    fallback: Any,
+    mvsep: Any,
+    args: argparse.Namespace,
+) -> Any:
+    merged = asdict(fallback)
+    saved_cfg = (
+        checkpoint_data.get("model_config")
+        if isinstance(checkpoint_data, dict)
+        else None
+    )
+    runtime_fields = getattr(mvsep, "RUNTIME_CONFIG_FIELDS", frozenset())
+    if isinstance(saved_cfg, dict):
+        for key, value in saved_cfg.items():
+            if key in merged and key not in runtime_fields:
+                merged[key] = value
+    merged["use_checkpoint"] = False
+    for arg_name, cfg_field in (
+        ("pupum2d_repo", "pupum2d_repo"),
+        ("pupum2d_subdir", "pupum2d_subdir"),
+        ("pupum2d_dir", "pupum2d_dir"),
+        ("pupum2d_branch", "pupum2d_branch"),
+        ("pupum2d_device", "pupum2d_device"),
+    ):
+        override = getattr(args, arg_name, None)
+        if override is not None and cfg_field in merged:
+            merged[cfg_field] = override
+    return mvsep.ModelConfig(**merged)
+
+
 def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
     """Load the reviewed separator module and its inference checkpoint."""
     mvsep, main_dir, model_script = load_mvsep_module()
@@ -279,9 +297,13 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
         )
 
     checkpoint = resolve_checkpoint(args, main_dir, mvsep)
+    torch = mvsep.torch
+    ckpt_data = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    if not isinstance(ckpt_data, dict):
+        raise RuntimeError(f"Unexpected checkpoint format in {checkpoint}.")
+
     fallback = _default_model_config(mvsep)
-    config = mvsep.inspect_checkpoint_config(str(checkpoint), fallback)
-    config.use_checkpoint = False
+    config = _config_from_checkpoint(ckpt_data, fallback, mvsep, args)
 
     if hasattr(args, "segment_seconds"):
         overlap_seconds = (
@@ -300,7 +322,6 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
                 "--overlap-seconds must be non-negative and shorter than the segment."
             )
 
-    torch = mvsep.torch
     default_device = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(args.device if args.device is not None else default_device)
     if device.type == "cuda":
@@ -318,20 +339,46 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Path, Path]:
             print("CUDA device lacks BF16 support; falling back to FP16.")
             args.precision = "fp16"
 
-    model = mvsep.ResonantConvGateSeparator(config)
-    parameter_count = sum(parameter.numel() for parameter in model.parameters())
-    encoder_count = sum(
-        parameter.numel() for parameter in model.encoder.parameters()
-    )
-    mask_count = sum(
-        parameter.numel() for parameter in model.mask_head.parameters()
+    model = mvsep.HarmonicSubbandSeparator(config)
+    if "model_state_dict" in ckpt_data:
+        report = mvsep.load_matching_state_dict(model, ckpt_data["model_state_dict"])
+        if "ema_state_dict" in ckpt_data:
+            ema_report = mvsep.load_matching_state_dict(model, ckpt_data["ema_state_dict"])
+            if ema_report.matched == 0:
+                raise RuntimeError(
+                    f"EMA state dict in {checkpoint} did not match any parameters."
+                )
+    else:
+        raw_state = ckpt_data.get("ema_state_dict") or ckpt_data
+        report = mvsep.load_matching_state_dict(model, raw_state)
+    if not report.is_exact:
+        raise RuntimeError(
+            f"Checkpoint {checkpoint} mismatch: matched {report.matched}/{report.expected}, "
+            f"missing={report.missing[:4]}, skipped={report.skipped[:4]}."
+        )
+    del ckpt_data
+    gc.collect()
+
+    if config.use_pupum2d:
+        model.attach_ssl_encoder(mvsep.load_frozen_pupum2d(config, device))
+        cond_label = f"frozen PupuM2D({config.pupum2d_subdir}, branch={config.pupum2d_branch})"
+    else:
+        cond_label = "none"
+
+    n_tot = sum(parameter.numel() for parameter in model.parameters())
+    n_adapt = (
+        sum(parameter.numel() for parameter in model.encoder.ssl_adapters.parameters())
+        if model.encoder.ssl_adapters is not None
+        else 0
     )
     print(
-        f"{config.num_bands}-band Conformer-RoPE parameters: "
-        f"{parameter_count / 1e6:.2f}M (encoder: {encoder_count / 1e6:.2f}M, "
-        f"mask head: {mask_count / 1e6:.2f}M)"
+        f"Harmonic Subband Conformer ({config.total_bands} bands, "
+        f"{config.cdf_f}x{config.cdf_t} 2x2 cDF, "
+        f"{config.entry_depth}+{config.bottleneck_depth}+{config.exit_depth} two-rate stages, "
+        f"cond={cond_label}): {n_tot / 1e6:.2f}M trainable params "
+        f"(separator {(n_tot - n_adapt) / 1e6:.2f}M + adapters {n_adapt / 1e6:.2f}M)"
     )
-    mvsep.load_inference_weights(model, str(checkpoint))
+
     model.to(device).eval()
     if getattr(args, "compile", False):
         model.encoder.compile_layers(mode="default")
@@ -404,7 +451,6 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
         raise ValueError("--segment-seconds is too short for the checkpoint STFT window.")
     if overlap < 0 or overlap >= chunk_size:
         raise ValueError("--overlap-seconds must be non-negative and shorter than the segment.")
-    mask_deadzone = float(getattr(args, "mask_deadzone", 0.0))
 
     print(f"Dataset: {len(mixtures)} mixtures from {args.dataset_dir.resolve()}")
     print(f"Model script: {model_script}")
@@ -412,8 +458,15 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
     print(
         f"Inference: device={device}, precision={args.precision}, "
         f"segment={args.segment_seconds:g}s, overlap={overlap_seconds:g}s, "
-        f"mask_deadzone={mask_deadzone:g}, compile={getattr(args, 'compile', False)}"
+        f"compile={getattr(args, 'compile', False)}"
     )
+    if config.use_pupum2d:
+        pupum2d_device = config.pupum2d_device or str(device)
+        print(
+            f"PupuM2D: repo={config.pupum2d_repo}, subdir={config.pupum2d_subdir}, "
+            f"dir={config.pupum2d_dir}, branch={config.pupum2d_branch}, "
+            f"device={pupum2d_device}"
+        )
     print(f"Output stems: {', '.join(args.stems)}")
 
     temporary_archive = temporary_archive_path(output_dir)
@@ -437,7 +490,6 @@ def process_dataset(args: argparse.Namespace) -> list[Path]:
                     device=device,
                     precision=args.precision,
                     show_progress=False,
-                    mask_deadzone=mask_deadzone,
                 )
                 by_model_stem = dict(zip(mvsep.STEMS, predictions))
                 selected_predictions: dict[str, Any] = {}
@@ -529,19 +581,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sliding-window overlap in seconds (default: 0.75 * --segment-seconds).",
     )
     parser.add_argument(
-        "--mask-deadzone",
-        type=float,
-        default=0.0,
-        help=(
-            "Optional inference soft-threshold on estimated vocal magnitude relative "
-            "to mixture in [0, 1). Default 0.0 avoids active-bin shrinkage and "
-            "preserves exact mixture consistency and maximum SDR."
-        ),
+        "--pupum2d-repo",
+        type=str,
+        default=None,
+        help="Override Hugging Face repo for frozen PupuM2D conditioning (default: mvsep default).",
+    )
+    parser.add_argument(
+        "--pupum2d-subdir",
+        type=str,
+        default=None,
+        help="Override PupuM2D subfolder inside the repo (default: mvsep default).",
+    )
+    parser.add_argument(
+        "--pupum2d-dir",
+        type=str,
+        default=None,
+        help="Override local directory for cached/downloaded PupuM2D weights (default: mvsep default).",
+    )
+    parser.add_argument(
+        "--pupum2d-branch",
+        choices=("student", "teacher"),
+        default=None,
+        help="Override PupuM2D encoder branch (default: mvsep default).",
+    )
+    parser.add_argument(
+        "--pupum2d-device",
+        type=str,
+        default=None,
+        help="Override separate device for frozen PupuM2D (e.g. cuda:1).",
     )
     parser.add_argument(
         "--compile",
         action="store_true",
-        help="Compile Conformer-RoPE encoder layers with torch.compile.",
+        help="Compile Harmonic Subband Conformer backbone blocks with torch.compile.",
     )
     parser.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument("--device", default=None, help="Torch device, for example cuda or cpu.")
@@ -567,8 +639,6 @@ def main() -> None:
         raise ValueError("--overlap-seconds cannot be negative.")
     if args.overlap_seconds >= args.segment_seconds:
         raise ValueError("--overlap-seconds must be smaller than --segment-seconds.")
-    if args.mask_deadzone < 0.0 or args.mask_deadzone >= 1.0:
-        raise ValueError("--mask-deadzone must be in [0, 1).")
     if len(args.stems) != len(set(args.stems)):
         raise ValueError("--stems cannot contain duplicates.")
 
