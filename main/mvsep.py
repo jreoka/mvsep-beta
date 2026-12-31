@@ -3579,7 +3579,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
     p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--min_lr", type=float, default=4e-5)
+    p.add_argument("--min_lr", type=float, default=1e-4)
     p.add_argument("--lr_decay_steps", type=int, default=200_000, help="Cosine decay horizon when --max_steps 0 (holds at min_lr after; 0 = constant LR).")
     p.add_argument("--adamw_lr_scale", type=float, default=0.5)
     p.add_argument("--warmup_steps", type=int, default=500)
